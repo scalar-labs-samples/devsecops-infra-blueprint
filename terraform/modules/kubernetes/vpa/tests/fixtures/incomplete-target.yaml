@@ -1,0 +1,2 @@
+targets:
+  no-kind: { class: A, namespace: velero }

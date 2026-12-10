@@ -1,0 +1,19 @@
+# ScalarDB Analytics Server Helm Chart: scalar-labs/scalardb-analytics-server
+
+scalarDbAnalyticsServer:
+  resources:
+    requests:
+      cpu: 500m        # Test環境はスケジューリング優先（limitでライセンス上限を担保）
+      memory: "4Gi"
+    limits:
+      cpu: "2"         # ライセンス上限: Pod あたり 2vCPU
+      memory: "4Gi"    # ライセンス上限: Pod あたり 4GB
+  # 旧 Pod を先に落とさず新 Pod を先に立てる。replicaCount=1 でも無停止ローリングになる。
+  # chart は readinessProbe を持たないが、startupProbe（grpc_health_probe）が成功するまで
+  # コンテナは started=false のままで Service の endpoints に入らないため、
+  # 新 Pod が ready になるまで旧 Pod がトラフィックを受け続ける。
+  strategy:
+    rollingUpdate:
+      maxUnavailable: "0%"
+
+  # nodeSelector は環境ごとにノード配置方針が異なるため values-{env}.yaml に定義する

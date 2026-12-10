@@ -1,0 +1,63 @@
+# Kong Operator Helm Chart
+# Chart: kong/kong-operator
+# Version: 1.3.0
+#
+# デプロイコマンド:
+# helm upgrade --install kong-operator kong/kong-operator \
+#   --create-namespace -n kong \
+#   -f charts/kong/values.yaml \
+#   --version 1.3.0
+#
+# TODO: CLIができたらenvironment.yamlから自動生成予定
+# Konnectとの接続設定はkubernetes/test/kong/に記載
+
+env:
+  ENABLE_CONTROLLER_KONNECT: "true"
+
+# ValidatingWebhookConfiguration を無効化する【意図的な設定】
+# kong-operator は install 時に webhook を登録するが、Pod が起動する前に
+# webhook が呼ばれて "service not found" エラーになる（鶏と卵問題）。
+# 無効化することでインストールを安定させる。
+#
+# 影響: KongGateway 等の設定ミスが Kubernetes レベルで検証されなくなる。
+#
+# 恒久対応方針: KGO v1.5.0 で ValidatingAdmissionWebhook が完全削除され、
+# ValidatingAdmissionPolicy / CRD CEL に移行完了（Closed）。
+# ただし対応する Helm chart は 2026-07 時点で未公開（最新: 1.3.0）のため、
+# この設定は引き続き必要。chart が v1.5.x 以降に更新された際に削除すること。
+# 参照: https://github.com/Kong/kong-operator/issues/949
+global:
+  webhooks:
+    validating:
+      enabled: false
+
+  # Konnect 向け ValidatingAdmissionPolicy を無効化する【意図的な設定】
+  # chart 同梱の VAPBinding 名が 63 字を超えており（84字 biding-autoscale... と
+  # 64字 binding-client-certificate...）、Kyverno が全レポートに付与する
+  # validatingadmissionpolicybinding.apiserver.io/<name> ラベルが不正になるため、
+  # background scan の EphemeralReport 作成がクラスタ全体で失敗する。
+  # 失うのは非推奨警告 2 件のみ（validationActions は Warn/Audit で enforcement ではなく、
+  # 対象は Konnect Dedicated Cloud Gateway と KongUpstream.client_certificate＝未使用）。
+  # chart が名前を 63 字以内に修正したら削除すること。
+  validatingPolicies:
+    konnectDataplaneAutoscale:
+      enabled: false
+
+# Kong Operator は Test・Staging 共に app ノードに配置する方針（system ノードは Vault 等のシステムコンポーネント専用）。
+# chart 1.3.0 の deployment.yaml は nodeSelector を参照しないため、nodeSelector ではなく nodeAffinity で指定する。
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: node-role
+              operator: In
+              values:
+                - app
+
+# Karpenter app-pool の taint に対応する toleration
+# app-pool: taint workload-type=app:NoSchedule が付いているため必須
+tolerations:
+  - key: workload-type
+    value: app
+    effect: NoSchedule

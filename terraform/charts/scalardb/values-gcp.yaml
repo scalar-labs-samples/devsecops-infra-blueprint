@@ -1,0 +1,22 @@
+# GCP（GKE）環境向け追加 values。values.yaml → values-db-postgresql-gcp.yaml → values-test.yaml
+# の後に重ねて適用する。
+#
+# GKE の app ノードプールは Spot VM（node_groups.app.spot = true）だが、GKE が付けるのは
+# cloud.google.com/gke-spot=true の**ラベル**で、taint は付かない（--node-taints を
+# 指定したときだけ付く任意の運用）。実測でも app / system の全ノードが taints: <none>
+# 。したがって下の toleration は現状マッチせず、効いていない。害は無いので
+# 残すが、**Pending の原因を toleration 不足と誤診しないこと**。
+# nodeSelector（node-role: app）は GKE 側モジュールが EKS と同名のラベルを付与するため値は AWS と同じ。
+scalardbCluster:
+  nodeSelector:
+    node-role: app
+
+  tolerations:
+    - key: cloud.google.com/gke-spot
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+
+  # 未設定だと chart が別名SA(scalardb-cluster-sa)を自作しPodがそちらを使うため明示
+  serviceAccount:
+    serviceAccountName: scalardb-cluster

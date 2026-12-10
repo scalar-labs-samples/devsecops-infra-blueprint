@@ -1,0 +1,43 @@
+# Pod だけを置く。namespaceSelector を持つポリシーは、kyverno test が Deployment（autogen）に対して
+# 元のポリシーの行を REASON Excluded で 1 行余分に出し、check-kyverno-test-log.sh が落ちるため（v1.19.1 で実測）。
+# Deployment への autogen は、module が足す spec.autogen と合わせて、apply 後に dry-run で見る（README の「検証」）。
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: pool-workloads
+policies:
+- ../../pool-workloads/require-resource-limits-pool-workloads.yaml
+resources:
+- resources.yaml
+variables: values.yaml
+results:
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - scalar/compliant-init-pod
+  kind: Pod
+  result: pass
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - app/violate-containers-no-resources-pod
+  kind: Pod
+  result: fail
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - app/violate-containers-no-limits-pod
+  kind: Pod
+  result: fail
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - scalar/violate-containers-no-memory-limit-pod
+  kind: Pod
+  result: fail
+- policy: require-resource-limits-pool-workloads
+  resources:
+  - app/violate-init-no-resources-pod
+  kind: Pod
+  result: fail

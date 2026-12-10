@@ -1,0 +1,27 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-service-type
+  annotations:
+    policies.kyverno.io/title: Service type を ClusterIP に限定
+    policies.kyverno.io/category: Network Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      アプリ namespace の Service は ClusterIP のみ許可する。type: LoadBalancer / NodePort は Kong（HTTPRoute）を経由しない公開経路を作ってしまい、
+      HTTPRoute 向けのガードレール（hostname 制限・認証プラグイン必須化・IP 制限必須化）が一切効かない。PolicyException で外したもの（Kong 自身の ingress Service 等。policies/exceptions/）は対象外。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["services"]
+  # spec.externalIPs は見ていない（ノードがプライベートサブネットにあり外から届かない前提）。
+  validations:
+  - expression: object.spec.?type.orValue('ClusterIP') == 'ClusterIP'
+    message: アプリ namespace の Service は ClusterIP のみ許可されています。公開は HTTPRoute 経由（Kong）に限ります。

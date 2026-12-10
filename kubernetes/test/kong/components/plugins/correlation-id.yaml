@@ -1,0 +1,22 @@
+# KongClusterPlugin: correlation-id（グローバル適用・cluster-scoped）
+# 全リクエストに X-Correlation-ID を付与する。
+# labels.global: "true" で KIC が全ルートに自動適用する（旧 KongPluginBinding Global を置換）。
+# 旧 KongPluginBinding（controlPlaneRef + scope: GlobalInControlPlane）は Konnect 同期モデル用で、
+# KIC モードでは翻訳対象外のため使わない。
+#
+# header_name: アプリ側が期待するヘッダー名に合わせて変更すること
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: correlation-id
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: correlation-id
+config:
+  header_name: X-Correlation-ID
+  generator: uuid#counter
+  echo_downstream: true

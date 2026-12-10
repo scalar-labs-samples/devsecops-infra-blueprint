@@ -1,0 +1,12 @@
+# ============================================================
+# Velero Helm values（Staging 環境専用上書き）
+# ============================================================
+# kube-prometheus-stack がある Staging では ServiceMonitor を有効化して
+# Prometheus がメトリクスを自動収集できるようにする。
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      # kube-prometheus-stack の ServiceMonitor セレクター（release ラベルで収集対象を判断）
+      release: kube-prometheus-stack

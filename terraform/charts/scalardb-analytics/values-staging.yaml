@@ -1,0 +1,54 @@
+# Staging環境固有設定
+# 読むのは Terraform（modules/kubernetes/scalardb-analytics の helm_release）だけ。
+# ANALYTICS_DB_ENDPOINT / ANALYTICS_DB_PORT は templatefile() で展開する
+# （templatefile() がコロンでエラーにするため $${env:...} とエスケープしている）
+# values.yaml（共通設定）の上に重ねて適用される（values-test.yaml は staging では読み込まれない）。
+# extraVolumes（rds-ca 等）は values-test.yaml のものが自動的に引き継がれるわけではないため、
+# 必要なものはこのファイルに個別に定義する。
+
+scalarDbAnalyticsServer:
+  serviceAccount:
+    serviceAccountName: "scalardb-analytics-server"
+
+  # Karpenter app-pool に乗せる
+  # app-pool ノードは workload-type: app / node-role: app の両ラベルを持つが、
+  # workload-type: app + toleration のみで app-pool に一意に載るため node-role は指定不要
+  nodeSelector:
+    workload-type: app
+
+  # app-pool の taint に対応する toleration
+  tolerations:
+    - key: workload-type
+      value: app
+      effect: NoSchedule
+
+  secretName: "scalardb-analytics-server-secret"
+
+  properties: |
+    # Catalog DB (Analytics メタデータ用 PostgreSQL)
+    # Staging は verify-ca + LibPQFactory で CA 証明書を検証する（test は NonValidatingFactory）
+    scalar.db.analytics.server.db.contact_points=jdbc:postgresql://${ANALYTICS_DB_ENDPOINT}:${ANALYTICS_DB_PORT}/analytics?ssl=true&sslmode=verify-ca&sslfactory=org.postgresql.ssl.LibPQFactory&sslrootcert=/home/scalardb/.postgresql/root.crt
+    scalar.db.analytics.server.db.username=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_USERNAME}
+    scalar.db.analytics.server.db.password=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_PASSWORD}
+
+    # Metering (S3)
+    # jclouds が IRSA 非対応のため metering 専用 IAM ユーザーの Access Key を使用する。
+    # 認証情報は ESO が ClusterSecretStore cloud-secrets（Secrets Manager）から環境変数に配る。
+    scalar.db.analytics.server.metering.storage.provider=aws-s3
+    scalar.db.analytics.server.metering.storage.containerName=my-infra-staging-analytics-metering
+    scalar.db.analytics.server.metering.storage.accessKeyId=$${env:SCALAR_DB_ANALYTICS_SERVER_METERING_STORAGE_ACCESS_KEY_ID}
+    scalar.db.analytics.server.metering.storage.secretAccessKey=$${env:SCALAR_DB_ANALYTICS_SERVER_METERING_STORAGE_SECRET_ACCESS_KEY}
+
+    # License
+    scalar.db.analytics.server.licensing.license_key=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_KEY}
+    scalar.db.analytics.server.licensing.license_check_cert_pem=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_CHECK_CERT_PEM}
+
+  # RDS CA 証明書マウント（values-test.yaml から継承・再掲）
+  extraVolumes:
+    - name: rds-ca
+      configMap:
+        name: rds-ca-cert
+
+  extraVolumeMounts:
+    - name: rds-ca
+      mountPath: /home/scalardb/.postgresql

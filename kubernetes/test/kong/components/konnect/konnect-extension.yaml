@@ -1,0 +1,18 @@
+# KonnectExtension: DataPlane を Konnect Control Plane に接続するための設定。
+# これがないと DataPlane が Konnect に繋がらず、OIDC 等のプラグインが届かない。
+# konnectNamespacedRef.name は3クラウド共通なのでここに置ける。
+apiVersion: konnect.konghq.com/v1alpha2
+kind: KonnectExtension
+metadata:
+  name: konnect-config
+  namespace: kong
+spec:
+  konnect:
+    controlPlane:
+      ref:
+        type: konnectNamespacedRef
+        konnectNamespacedRef:
+          name: my-infra-test-control-plane
+  clientAuth:
+    certificateSecret:
+      provisioning: Automatic

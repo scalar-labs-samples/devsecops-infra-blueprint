@@ -1,0 +1,17 @@
+# operator: Exists で全 taint を許容する（意図的な設定）
+# DaemonSet として全ノードに配置するため、system / Spot など
+# どのノードに taint が付いていても node-exporter が乗れるようにしている
+tolerations:
+  - operator: Exists
+
+# DaemonSet Pod は担当ノード固定で他ノードに逃げられないため、CPU が埋まったノードでは
+# 永久に Pending になる。夜間停止明けの滞留 Pod より先にスケジュールさせる。
+priorityClassName: system-node-critical
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi

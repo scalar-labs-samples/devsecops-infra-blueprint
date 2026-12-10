@@ -1,0 +1,35 @@
+# KongClusterPlugin: opentelemetry（グローバル適用・分散トレーシング）
+# labels.global: "true" で KIC が全ルートに自動適用する（旧 KongPluginBinding Global を置換）。
+#
+# ルーティング設計:
+#   Kong → Alloy（port 4318 HTTP）→ GitLab Observability（OTLP）
+#   Alloy でサンプリング（traces_sampling_rate=1.0 = 100%）と k8s メタデータ付与を行ってから GitLab に転送する。
+#
+# logs_endpoint を設定しない理由:
+#   Kong の stdout/stderr ログは Alloy の loki.source.kubernetes.pods が既に収集している。
+#   OTel 経由で logs_endpoint に送ると二重収集になる上、Alloy の Loki exporter が
+#   同期的にレスポンスを待つため Kong 側で read_timeout が発生する。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: opentelemetry
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: opentelemetry
+config:
+  # HTTP/OTLP エンドポイント（port 4318）でトレースを Alloy に送信する。
+  # Alloy がサンプリング（100%）+ k8s メタデータ付与 → GitLab Observability に転送。
+  traces_endpoint: http://alloy.monitoring.svc.cluster.local:4318/v1/traces
+  sampling_rate: 1.0
+  resource_attributes:
+    service.name: kong-gateway
+  queue:
+    max_coalescing_delay: 1
+    max_batch_size: 200
+  connect_timeout: 1000
+  send_timeout: 5000
+  read_timeout: 5000

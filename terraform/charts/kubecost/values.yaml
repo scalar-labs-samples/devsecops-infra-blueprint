@@ -1,0 +1,80 @@
+# 3クラウド共通。${CLUSTER_ID} / ${STORAGE_CLASS} は modules/kubernetes/kubecost が埋める。
+# chart version を上げたら helm template で images を再測し、kyverno.allowed_images を合わせる。
+
+global:
+  clusterId: "${CLUSTER_ID}"
+  defaultStorageClass: "${STORAGE_CLASS}"
+
+  # app は入れない。chart の selector と食い違い Deployment が拒否される。
+  additionalLabels:
+    team: infra
+
+telemetry:
+  enabled: false
+
+reporting:
+  logCollection: false
+
+productKey:
+  enabled: false
+
+# 特権系とスコープ外の2つ。
+networkCosts:
+  enabled: false
+
+clusterController:
+  enabled: false
+
+cloudCost:
+  enabled: false
+
+forecasting:
+  enabled: false
+
+# finopsagent には global.additionalLabels が届かない。
+finopsagent:
+  podLabels:
+    app: kubecost
+    team: infra
+  nodeSelector:
+    node-role: system
+
+frontend:
+  nodeSelector:
+    node-role: system
+  # chart 既定は requests だけで limits が無い。VPA（RequestsOnly）が requests を下げると使用量の上限が
+  # 無くなるので memory だけ上限を置く（GKE の推奨値は 14Mi）。CPU は超えても絞られるだけなので置かない。
+  resources:
+    requests:
+      cpu: 10m
+      memory: 55Mi
+    limits:
+      memory: 256Mi
+
+# keep を外す（null の明示が必要）。残すと enabled = false で PD が孤児になる。
+localStore:
+  nodeSelector:
+    node-role: system
+  # chart 既定は resources: {}（BestEffort）。minikube 実測の peak は 53Mi。
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  persistentVolume:
+    size: 8Gi
+    annotations:
+      helm.sh/resource-policy: null
+
+# PVC 2本を emptyDir にする。再起動後は localStore から数分で再導出される。
+aggregator:
+  nodeSelector:
+    node-role: system
+  useEmptyDir: true
+  emptyDirDbStorageSizeLimit: 8Gi
+  # requests（cpu 100m / memory 3Gi）は chart 既定。limits は既定で空。
+  # minikube 実測の peak は 1.75Gi（初回の集計時）。同居する Vault / Kyverno を守るため上限を置く。
+  resources:
+    limits:
+      memory: 4Gi

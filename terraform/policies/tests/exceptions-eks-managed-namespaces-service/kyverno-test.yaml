@@ -1,0 +1,33 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-eks-managed-namespaces-service
+# policies/exceptions/eks-managed-namespaces.yaml だけを載せる（skip がこの例外から来たと言えるように、1 テスト 1 例外）。
+# app/ は例外の外の pass・fail のケース。対象と同じ namespace でも、名前・ラベル・type が違えば外れない。
+policies:
+- ../../checks/restrict-service-type.yaml
+exceptions:
+- ../../exceptions/eks-managed-namespaces.yaml
+resources:
+- resources.yaml
+results:
+- policy: restrict-service-type
+  resources:
+  - app/compliant
+  kind: Service
+  result: pass
+- policy: restrict-service-type
+  resources:
+  - app/loadbalancer
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - gmp-system/nodeport
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - kube-system/nodeport
+  kind: Service
+  result: skip

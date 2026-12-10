@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Konnect 接続を足す単位。読み込まない overlay は Konnect 非接続のまま動く。
+# 読み込む overlay は control-plane-patch.yaml で Konnect 側の名前を必ず入れること。
+# ⚠️ この component を読み込んだ overlay に kubectl delete -k を使わない。
+# KonnectGatewayControlPlane の削除は Konnect（SaaS）側の Control Plane ごと消し、
+# 再作成すると ID が変わって DataPlane が 401 になる。Gateway だけを消すこと。
+resources:
+  - control-plane.yaml
+  - konnect-extension.yaml
+  - konnect-auth.yaml
+
+# target: を書かない形式。未マッチで kustomize が exit 1 になるため CI で検出できる。
+# 入口 LB の Service kong-edge（Terraform）は、DataPlane の Pod の labels（base の podTemplateSpec.metadata.labels）で Pod を選ぶ。
+# ここに Pod の labels を触る patch（inline を含む）を足すと scripts/check-kong-edge-selector.sh が落ちる（検査は base しか読まないので、
+# patch 側で止めている。見ない形はスクリプト冒頭）。
+# 足すときは同じ MR でその検査を描画結果を見る形に直す。
+patches:
+  - path: gateway-configuration-extensions-patch.yaml

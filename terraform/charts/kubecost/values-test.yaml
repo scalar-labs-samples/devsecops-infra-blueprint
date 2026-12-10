@@ -1,0 +1,8 @@
+global:
+  additionalLabels:
+    env: test
+
+# finopsagent には global.additionalLabels が届かない。
+finopsagent:
+  podLabels:
+    env: test

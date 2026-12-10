@@ -1,0 +1,13 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+metadata:
+  name: values
+namespaceSelector:
+- name: app
+  labels:
+    kubernetes.io/metadata.name: app
+    example.io/node-pool: app
+- name: scalar
+  labels:
+    kubernetes.io/metadata.name: scalar
+    example.io/node-pool: scalar

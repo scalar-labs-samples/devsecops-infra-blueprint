@@ -1,0 +1,16 @@
+# GCP（GKE）環境向け追加 values。共通 values.yaml に重ねて使用する。
+#
+# GKE は Spot ノードプールに cloud.google.com/gke-spot=true の**ラベル**を付けるが、
+# taint は付けない（--node-taints を指定したときだけ付く任意の運用）。実測でも
+# app / system の全ノードが taints: <none>。
+# したがって下の gke-spot toleration は現状マッチせず、効いていない。害は無いので
+# 残すが、**Pending の原因を toleration 不足と誤診しないこと**。
+# Helm の配列はマップマージで置換されるため、共通 values の workload-type toleration も併記する。
+tolerations:
+  - key: workload-type
+    value: app
+    effect: NoSchedule
+  - key: cloud.google.com/gke-spot
+    operator: Equal
+    value: "true"
+    effect: NoSchedule

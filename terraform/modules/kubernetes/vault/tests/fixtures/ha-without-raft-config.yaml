@@ -1,0 +1,7 @@
+# HA を有効にしたまま raft の config を書いていない（chart 既定の config には seal が無い）
+server:
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true

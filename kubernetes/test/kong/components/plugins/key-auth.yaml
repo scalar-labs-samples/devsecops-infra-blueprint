@@ -1,0 +1,18 @@
+# サービス個別適用 — 認証が必要なルート/サービスにのみ使用すること
+# グローバルに適用すると全エンドポイントでAPIキーが必須になるため注意
+# 使い方（KIC モデル）: このファイルを対象 HTTPRoute と同じ namespace にコピーし、
+#   HTTPRoute に konghq.com/plugins: key-auth 注釈を付ける。
+#   KIC は同一 namespace の KongPlugin しか解決しないため namespace を合わせること。
+#   旧 KongPluginBinding は Konnect 同期モデル用で KIC モードでは翻訳されない。
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: key-auth
+  namespace: kong
+  labels:
+    example.io/apply-stage: plugins
+plugin: key-auth
+config:
+  key_names:
+    - apikey
+  hide_credentials: true

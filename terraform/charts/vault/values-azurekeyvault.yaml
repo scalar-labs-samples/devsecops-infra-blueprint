@@ -1,0 +1,93 @@
+# Azure test 環境固有設定（azurekeyvault seal / standalone / SPOF 許容構成）
+# Staging 以降は HA・マルチレプリカ設定を上書きする別ファイルを extra_values_files で渡すこと。
+#
+# TENANT_ID / VAULT_NAME / KEY_NAME は unseal.config から Terraform の templatefile() で
+# 注入される（terraform/modules/kubernetes/vault/main.tf 参照）。
+# serviceAccount.annotations / extraLabels / dataStorage.storageClass はここに書かず、
+# モジュールの service_account_annotations / pod_labels / storage_class 変数（helm set）で注入する。
+#
+# 【Azure Workload Identity について】
+# Pod に azure.workload.identity/use: "true" ラベル（pod_labels 変数）と
+# azure.workload.identity/client-id アノテーション（service_account_annotations 変数）を
+# 呼び出し元が付与することで、Azure AD Workload Identity が UAMI（User Assigned Managed Identity）の
+# フェデレーション認証を行い、Key Vault への client_secret 不要でアクセスできる。
+# UAMI には Key Vault Crypto User ロールの付与が必要（未設定・要対応:）。
+#
+# 【PVC 永続化の注意】
+# dataStorage の reclaimPolicy はデフォルト Delete のため、PVC を誤削除すると
+# Vault データが失われ初期化からやり直しになる。本番昇格前に Retain への変更を検討すること。
+#
+# 【Terraform（modules/vault）→ Vault API アクセスについて】
+# AKS 版は service.type = NodePort（31820）で公開し、
+# GitLab Runner（同一 VNet 内）から直接 Vault API に到達させる。
+# Runner は AllowVNetInBound デフォルトルールで通信可能（NSG 追加不要）。
+#
+# 【Audit Log】
+# 初期化後に vault audit enable file file_path=/vault/data/audit.log で有効化すること（Phase 1a 相当）。
+# auditStorage は無効（dataStorage と同じ PVC に格納）。/vault/audit は存在しない点に注意。
+
+server:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  ha:
+    # Test 環境は SPOF 許容で standalone 構成（HA 不要）
+    enabled: false
+  dataStorage:
+    enabled: true
+    size: 10Gi
+  standalone:
+    config: |
+      ui = true
+
+      listener "tcp" {
+        tls_disable = 1
+        address = "[::]:8200"
+        cluster_address = "[::]:8201"
+      }
+
+      storage "file" {
+        path = "/vault/data"
+      }
+
+      seal "azurekeyvault" {
+        # client_id / client_secret を書かないため go-kms-wrapping は
+        # NewDefaultAzureCredential に落ち、この tenant_id は参照されない
+        # （実効値は Workload Identity webhook が注入する AZURE_TENANT_ID）。
+        # unseal が 403 で落ちた場合はここではなく Pod の env と FIC の subject を確認すること。
+        tenant_id      = "${tenant_id}"
+        vault_name     = "${vault_name}"
+        key_name       = "${key_name}"
+      }
+  service:
+    # self-hosted Runner（同一 VNet 内 VM）から terraform apply できるよう NodePort で公開
+    # AllowVNetInBound デフォルトルールで通信可能（NSG 追加不要）
+    type: NodePort
+    nodePort: 31820
+  nodeSelector:
+    # AKS がシステムノードプールに自動付与する予約ラベル（値は小文字 system）。
+    # プロジェクト側で node_labels を持たないための暫定。長期的には AWS/GCP と同じ
+    # node-role: system に揃える（AKS モジュールに node_labels を追加する別 MR）。
+    # 注意: modules/azure/kubernetes-cluster の default_node_pool に
+    #       only_critical_addons_enabled = true を入れると CriticalAddonsOnly taint が付き、
+    #       toleration の無い vault-0 / injector は Pending になる。
+    kubernetes.azure.com/mode: system
+
+injector:
+  nodeSelector:
+    # AKS がシステムノードプールに自動付与する予約ラベル（値は小文字 system）。
+    # プロジェクト側で node_labels を持たないための暫定。長期的には AWS/GCP と同じ
+    # node-role: system に揃える（AKS モジュールに node_labels を追加する別 MR）。
+    # 注意: modules/azure/kubernetes-cluster の default_node_pool に
+    #       only_critical_addons_enabled = true を入れると CriticalAddonsOnly taint が付き、
+    #       toleration の無い vault-0 / injector は Pending になる。
+    kubernetes.azure.com/mode: system
+  # Test 環境は system ノードが 1 台のため affinity 無効化（vault-0 と injector を同居させる）
+  affinity: {}
+
+ui:
+  enabled: true

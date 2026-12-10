@@ -1,0 +1,7 @@
+# このリポジトリは issue を受け付けていません。
+# （設定の Features で Issues も無効にしてください。これはその保険です）
+blank_issues_enabled: false
+contact_links:
+  - name: このリポジトリは参考実装です（issue・PR は受け付けていません）
+    url: https://github.com/scalar-labs-samples/devsecops-infra-blueprint/blob/main/CONTRIBUTING.md
+    about: 詳しくは CONTRIBUTING.md を読んでください。

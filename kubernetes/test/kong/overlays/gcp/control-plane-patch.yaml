@@ -1,0 +1,11 @@
+# Konnect（SaaS）側の名前。クラウドをまたいで一意でなければならない。
+# AWS と同じ名前にすると同じ Control Plane に相乗りする。component 側は
+# この名前を持たないので、落とすと Konnect API が受理せず apply が落ちる。
+apiVersion: konnect.konghq.com/v1alpha2
+kind: KonnectGatewayControlPlane
+metadata:
+  name: my-infra-test-control-plane
+  namespace: kong
+spec:
+  createControlPlaneRequest:
+    name: my-infra-gcp-test

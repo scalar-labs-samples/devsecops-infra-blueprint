@@ -1,0 +1,32 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-image-allowlist
+  annotations:
+    policies.kyverno.io/title: 許可されたイメージのみ使用可能
+    policies.kyverno.io/category: Supply Chain Security
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: 承認済みイメージ以外の Pod 起動をブロックする。例外は PolicyException（policies/exceptions/）で外す。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  variables:
+  # テスト用の値。module が tfvars の allowed_images で置き換える。
+  - name: allowedImages
+    expression: "['nginx:alpine']"
+  validations:
+  - expression: >-
+      object.spec.containers.all(c, c.image in variables.allowedImages)
+    message: 許可リスト外のコンテナイメージが使用されています。terraform.tfvars の kyverno.allowed_images を確認してください。
+  - expression: >-
+      object.spec.?initContainers.orValue([]).all(c, c.image in variables.allowedImages)
+    message: 許可リスト外の initContainer イメージが使用されています。terraform.tfvars の kyverno.allowed_images を確認してください。

@@ -1,0 +1,100 @@
+# Staging環境: Vault Helm Chart 差分設定
+# values-<seal_type>.yaml（server 設定 / standalone config 等）はモジュールが先に読み込む。
+# このファイルはその上に重ねて適用されるため、差分のみ記述する。
+# seal_stanza はモジュールが charts/vault/seal-<seal_type>.hcl.tftpl から描画して渡す
+# （raft の設定は AWS / GCP で共通のためこのファイルに1つだけ置く。）。
+# config: | ブロック内の字下げに合わせて indent(8, ...) で差し込む。
+
+server:
+  # ============================================================
+  # Raft HA（3レプリカ）
+  # Test環境はSPOF許容のStandalone。Stagingは可用性のためHA構成とする。
+  # Vault未起動のため移行リスクなし（初回起動からHA構成で立ち上げる）
+  # ============================================================
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true
+      setNodeId: true
+      config: |
+        ui = true
+
+        listener "tcp" {
+          tls_disable = 1  # TODO(Phase C): cert-manager + Vault PKI でTLS化する
+          address = "[::]:8200"
+          cluster_address = "[::]:8201"
+        }
+
+        storage "raft" {
+          path = "/vault/data"
+
+          retry_join {
+            leader_api_addr = "http://vault-0.vault-internal:8200"
+          }
+          retry_join {
+            leader_api_addr = "http://vault-1.vault-internal:8200"
+          }
+          retry_join {
+            leader_api_addr = "http://vault-2.vault-internal:8200"
+          }
+        }
+
+        ${indent(8, seal_stanza)}
+
+        service_registration "kubernetes" {}
+
+  # ⚠️ file ストレージ → raft への移行: apply 前に必ず vault operator raft snapshot save でスナップショットを取得すること
+  # Standalone設定は ha.enabled: true で無効化されるが明示的に空にする
+  standalone:
+    enabled: false
+
+  # 実測 ~30m/pod。r6a.xlarge 対応のため requests を実測ベースに調整
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  service:
+    # staging は CI で kubectl port-forward 経由でアクセスするため ClusterIP で十分
+    # test は NodePort (31820) を values-awskms.yaml で継続使用
+    type: ClusterIP
+
+  # Raft クォーラムのため replica=3 必須。node=2 のため required anti-affinity は使えない。
+  # chart の HA デフォルト affinity（required）を無効化し、topologySpreadConstraints で 2/1 分散を強制する。
+  affinity: ""
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: vault
+
+  nodeSelector:
+    node-role: system
+
+injector:
+  # HA構成に合わせて2レプリカ
+  replicas: 2
+  nodeSelector:
+    node-role: system
+  # maxSurge: 0 / maxUnavailable: 1 で rolling update デッドロックを防ぐ
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  # chart template は {{- if .Values.injector.affinity }} のみで判定するためデフォルトがなく、明示指定が必要
+  # ラベルは vault chart templates/_helpers.tpl の injector.labels で確認済み
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vault-agent-injector
+              app.kubernetes.io/instance: vault

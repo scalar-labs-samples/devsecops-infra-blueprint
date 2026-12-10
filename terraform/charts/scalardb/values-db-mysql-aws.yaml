@@ -1,0 +1,52 @@
+# ScalarDB 接続先カスタマイズ - MySQL（RDS, app-db-mysql）
+#
+# このファイルを app-scalardb.yaml の valueFiles に追加して使います。
+#
+# 接続先エンドポイントを contact_points に直接記載する。
+# RDS を作り直した場合はエンドポイントが変わるため、このファイルを更新してコミットすること。
+# 💡 Aurora MySQL も同じ設定で使用可能
+#
+# 使い方:
+#   kubernetes/staging/overlays/aws/scalardb/mysql/kustomization.yaml を
+#   ArgoCD Application に適用することで自動的にこのファイルが読み込まれます。
+
+scalardbCluster:
+  scalardbClusterNodeProperties: |
+    ### Membership configurations
+    scalar.db.cluster.membership.type=KUBERNETES
+    scalar.db.cluster.membership.kubernetes.endpoint.namespace_name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAMESPACE_NAME}
+    scalar.db.cluster.membership.kubernetes.endpoint.name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAME}
+
+    ### Storage configurations - MySQL（RDS）
+    scalar.db.storage=jdbc
+    scalar.db.contact_points=jdbc:mysql://my-infra-staging-app-db-mysql.xxxxxxxxxxxx.ap-northeast-1.rds.amazonaws.com:3306/scalardb?sslMode=verify-ca&trustStore=file:///etc/scalardb/truststore/truststore.jks&trustStorePassword=${env:SCALAR_DB_TRUSTSTORE_PASS}
+    scalar.db.username=${env:SCALAR_DB_USERNAME}
+    scalar.db.password=${env:SCALAR_DB_PASSWORD}
+    scalar.db.consensus_commit.isolation_level=SERIALIZABLE
+
+    ### Connection pool (Staging: 1 Pod × 200 = 200接続。3 Pod 時は 600接続)
+    scalar.db.jdbc.connection_pool.min_idle=20
+    scalar.db.jdbc.connection_pool.max_total=200
+
+    ### SQL configurations
+    scalar.db.sql.enabled=true
+
+    ### Auth configurations
+    scalar.db.cluster.auth.enabled=true
+
+    ### Prometheus metrics
+    scalar.db.cluster.node.prometheus_exporter.port=9080
+
+    ### License configurations
+    scalar.db.cluster.node.licensing.license_key=${env:SCALAR_DB_CLUSTER_LICENSE_KEY}
+    scalar.db.cluster.node.licensing.license_check_cert_pem=${env:SCALAR_DB_CLUSTER_LICENSE_CHECK_CERT_PEM}
+
+  extraVolumes:
+    - name: rds-truststore
+      secret:
+        secretName: rds-mysql-truststore
+
+  extraVolumeMounts:
+    - name: rds-truststore
+      mountPath: /etc/scalardb/truststore
+      readOnly: true

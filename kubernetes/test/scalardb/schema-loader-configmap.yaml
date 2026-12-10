@@ -1,0 +1,22 @@
+# ScalarDB Schema Loader 用 ConfigMap
+# - schema.json: テスト用テーブル定義
+# coordinator テーブルは Job の --coordinator フラグで自動作成
+# サンプル定義。実アプリは独自 ConfigMap + Job で管理すること
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scalardb-schema
+  namespace: scalardb
+data:
+  schema.json: |
+    {
+      "test.orders": {
+        "transaction": true,
+        "partition-key": ["order_id"],
+        "columns": {
+          "order_id": "TEXT",
+          "user_id":  "INT",
+          "amount":   "INT"
+        }
+      }
+    }

@@ -1,0 +1,920 @@
+alloy:
+  configMap:
+    content: |
+      // ============================================================
+      // エクスポーター定義
+      // 各送信先は対応する変数が空文字の場合は生成されない。
+      // ============================================================
+
+      %{~ if GITLAB_OTLP_ENDPOINT != "" ~}
+      // GitLab Observability（OTLP HTTP）
+      otelcol.exporter.otlphttp "gitlab" {
+        client {
+          endpoint = "${GITLAB_OTLP_ENDPOINT}"
+          headers = {
+            "PRIVATE-TOKEN" = sys.env("GITLAB_TOKEN"),
+          }
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if LOKI_ENDPOINT != "" ~}
+      // Loki（ログ直接書き込み）
+      loki.write "local" {
+        endpoint {
+          url = "${LOKI_ENDPOINT}"
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if TEMPO_ENDPOINT != "" ~}
+      // Tempo（トレース OTLP gRPC）
+      otelcol.exporter.otlp "tempo" {
+        client {
+          endpoint = "${TEMPO_ENDPOINT}"
+          tls {
+            insecure = true
+          }
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if PROMETHEUS_REMOTE_WRITE_URL != "" ~}
+      // Prometheus（remote_write）
+      prometheus.remote_write "local" {
+        endpoint {
+          url = "${PROMETHEUS_REMOTE_WRITE_URL}"
+        }
+      }
+      %{~ endif ~}
+
+      // ============================================================
+      // ログ収集（全 Pod・全 Namespace の stdout/stderr）
+      // ============================================================
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // __meta_kubernetes_* からLokiラベルを生成してloki.source.kubernetesに渡す。
+      // stage.labels で k8s_namespace_name 等を参照する方法は動作しないため
+      // discovery.relabel で事前にラベルを設定する（gcp-seconddemo と同じパターン）。
+      discovery.relabel "pod_logs" {
+        targets = discovery.kubernetes.pods.targets
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+      }
+
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pod_logs.output
+        forward_to = [loki.process.add_labels.receiver]
+
+        // discovery.kubernetes "pods" はノードを絞らずクラスタ全体の Pod を返すため、
+        // clustering が無いと DaemonSet の全 Pod が全ログを収集し、ノード数ぶん重複して
+        // 取り込まれる（公式ドキュメントの記述は「clustered mode でなければこのブロックは
+        // no-op で、受け取った全ターゲットからログを収集する」。重複はここから導いた帰結）。
+        // メトリクス側の prometheus.scrape 各所と同じ扱いに揃える。
+        // 自ノード絞り込み（selectors の spec.nodeName=$HOSTNAME）は採らない。
+        // HOSTNAME が取れないとターゲット 0 件＝ログ全損で静かに壊れる側に倒れる。
+        clustering { enabled = true }
+      }
+
+      // level を Loki ラベルに付与（namespace/pod/container は discovery.relabel で設定済み）
+      loki.process "add_labels" {
+        // Java スタックトレース等の multiline ログを1エントリに結合する。
+        // タブ（\t）で始まる行は前のエントリの続きとして扱う。
+        stage.multiline {
+          firstline     = "^[^\\t]"
+          max_wait_time = "3s"
+        }
+
+        // ── level 抽出（フォーマット自動判別）──────────────────────────
+        // JSON ログ（行頭が { または空白+{ のもの）
+        stage.match {
+          selector = `{pod!=""} |~ "^\\s*\\{"`
+          stage.json {
+            expressions = { level = "level" }
+          }
+        }
+
+        // 非JSON ログから level を正規表現で抽出（logfmt / プレーンテキスト両対応）
+        // logfmt の stage.logfmt は " を含むログで failed to decode logfmt エラーになるため regex に変更。
+        stage.match {
+          selector = `{pod!=""} !~ "^\\s*\\{"`
+          stage.regex {
+            expression = `(?i)(?:level|severity)=["']?(?P<level>[a-zA-Z]+)`
+          }
+        }
+
+        // 数値 level を文字列に正規化（pino / Bunyan 等: 10=trace 20=debug 30=info 40=warn 50=error 60=fatal）
+        // level="" のまま残ると Loki のクエリで level フィルタが効かなくなる
+        stage.match {
+          selector = `{pod!=""} |~ "\"level\":\\s*[0-9]"`
+          stage.template {
+            source   = "level"
+            template = `{{ if eq .Value "10" }}trace{{ else if eq .Value "20" }}debug{{ else if eq .Value "30" }}info{{ else if eq .Value "40" }}warn{{ else if eq .Value "50" }}error{{ else if eq .Value "60" }}fatal{{ else }}{{ .Value }}{{ end }}`
+          }
+        }
+
+        stage.labels {
+          values = { level = "" }
+        }
+
+        // Kong ログに service_name ラベルを付与（Tempo → Loki ジャンプで service_name="kong-gateway" で検索するため）
+        stage.match {
+          selector = `{namespace="kong"}`
+          stage.static_labels {
+            values = { service_name = "kong-gateway" }
+          }
+        }
+
+        // Kong アクセスログは間引かない。セキュリティ調査用（攻撃の照合・偵察段階の追跡）で、
+        // 認証なしの 2xx こそ偵察のリクエストになる。保持期間は Loki の retention_stream（90 日）。
+        //   
+        //
+        // 90 日残すので秘密はここで伏せる。Kong のシリアライザが伏せるのは authorization /
+        // proxy-authorization ヘッダーだけで、Cookie・Set-Cookie と URL のクエリ（OIDC の code 等）は
+        // 平文で出る。file-log の custom_fields_by_lua は KONG_UNTRUSTED_LUA=off で使えない。
+        // GitLab Observability へ送る分も同じ行なので forward_to より前で伏せる。
+        // 伏せるのは下に並べた名前のヘッダー・クエリだけ（拒否リスト）。別名の秘密は伏せない。
+        // selector は terraform/charts/loki/values.yaml の retention_stream（90 日）と同じ文字列にし、
+        // stage.replace を selector の直後に置く。食い違うと infra の plan が落ちる（modules/contracts/loki-retention）。
+        stage.match {
+          selector = `{namespace="kong", container="proxy"}`
+          // ヘッダー（値は文字列か配列。名前は Kong が小文字で出す）。authorization 系は Kong が伏せる
+          stage.replace {
+            expression = `"(?:cookie|set-cookie|apikey|x-api-key|x-auth-token|x-access-token|private-token|x-csrf-token|x-xsrf-token|x-amz-security-token)":("(?:[^"\\]|\\.)*"|\[(?:"(?:[^"\\]|\\.)*",?)*\])`
+            replace    = `"REDACTED"`
+          }
+          // request.querystring の値。key は Keycloak のアクショントークン（パスワード再設定・
+          // メール確認のリンク）、id_token_hint は RP-Initiated Logout の ID トークン
+          stage.replace {
+            expression = `(?i)"(?:code|session_code|access_token|id_token|id_token_hint|refresh_token|token|key|client_secret|client_assertion|assertion|samlresponse|password|apikey|api_key|private_token|x-amz-signature|x-amz-security-token)":("(?:[^"\\]|\\.)*"|\[(?:"(?:[^"\\]|\\.)*",?)*\])`
+            replace    = `"REDACTED"`
+          }
+          // クエリの名前は大文字小文字を区別しない（(?i)）。2 本目と 3 本目の名前の一覧は揃える。
+          // uri / upstream_uri / url / location と、nginx エラーログの request 行に入るクエリ。
+          // # の直後（implicit flow のフラグメント）も拾う。Kong は / を \/ と出すので、
+          // 値は \ で打ち切らずエスケープごと伏せる
+          stage.replace {
+            expression = `(?i)[?&#](?:code|session_code|access_token|id_token|id_token_hint|refresh_token|token|key|client_secret|client_assertion|assertion|samlresponse|password|apikey|api_key|private_token|x-amz-signature|x-amz-security-token)=((?:[^&"#\s\\]|\\.)*)`
+            replace    = `REDACTED`
+          }
+        }
+
+        forward_to = [
+          %{ if LOKI_ENDPOINT != "" ~}loki.write.local.receiver,%{~ endif ~}
+          %{ if GITLAB_OTLP_ENDPOINT != "" ~}otelcol.receiver.loki.gitlab.receiver,%{~ endif ~}
+          %{~ if KONG_ARCHIVE_S3_BUCKET != "" || KONG_ARCHIVE_GCP_PROJECT != "" ~}loki.process.kong_archive.receiver,%{~ endif ~}
+        ]
+      }
+      %{~ if KONG_ARCHIVE_S3_BUCKET != "" || KONG_ARCHIVE_GCP_PROJECT != "" ~}
+      // ============================================================
+      // Kong のアクセスログの 90 日の置き場
+      // ============================================================
+      // test は日常の確認を GitLab Observability に一本化しているが、保持期間の保証が無いため、
+      // 90 日分は入れておくだけの置き場に別に送る。AWS は S3、GCP は Cloud Logging の 90 日バケット
+      // （置き場は infra 層が作る。AWS: modules/aws/storage、GCP: environments/gcp/test/infra/kong-access-logs.tf）。
+      //
+      // loki.process "add_labels" の forward_to から分けるので、届くのは stage.replace で秘密を伏せた後の行。
+      // ここで Kong の proxy コンテナ以外を落とす。LogQL の selector は空文字に一致する条件だけでは
+      // 書けないため、=~".+" を添えて「ラベルがあって kong / proxy 以外」を落とす。
+      // 残す範囲は上の add_labels の `{namespace="kong", container="proxy"}`（秘密を伏せる範囲）と同じにする。
+      // 片方だけ変えると、伏せていない行が 90 日残るか、何も送られなくなる。
+      //
+      // 送れなかったことは通知しない（test はベストエフォート）。GitLab Observability の
+      // otelcol_exporter_send_failed_log_records_total / otelcol_exporter_enqueue_failed_log_records_total と、
+      // GCP の transform で落ちた payload の otelcol_receiver_refused_log_records_total（どれも alloy_self_filter で送信済み）の
+      // kong_archive の系列で見る。
+      loki.process "kong_archive" {
+        stage.match {
+          selector            = `{namespace=~".+", namespace!="kong"}`
+          action              = "drop"
+          drop_counter_reason = "kong_archive_not_kong_proxy"
+        }
+        stage.match {
+          selector            = `{container=~".+", container!="proxy"}`
+          action              = "drop"
+          drop_counter_reason = "kong_archive_not_kong_proxy"
+        }
+
+        forward_to = [otelcol.receiver.loki.kong_archive.receiver]
+      }
+
+      otelcol.receiver.loki "kong_archive" {
+        output {
+          %{~ if KONG_ARCHIVE_GCP_PROJECT != "" ~}
+          logs = [otelcol.processor.transform.kong_archive.input]
+          %{~ else ~}
+          logs = [otelcol.processor.batch.kong_archive.input]
+          %{~ endif ~}
+        }
+      }
+
+      %{~ if KONG_ARCHIVE_GCP_PROJECT != "" ~}
+      // Cloud Logging のログ名とプロジェクトを決める。ログ名は infra 層の output（kong_access_log_id）を
+      // monitoring module 経由で受け取るので、Sink の filter と _Default の除外と同じ値になる。
+      // error_mode は propagate: set が失敗したものを既定のログ名で書くと Sink に入らず 30 日で消えるので、
+      // 書かずに落とす。propagate は error を pipeline に返すので、落ちる単位は行ではなく payload 全体
+      // （receiver から渡された 1 リクエスト分。最大 2000 行規模）。今の set は定数の代入なので失敗は想定していないが、
+      // 失敗したら数百〜2000 行がまとめて欠ける。落とした分は手前の otelcol.receiver.loki "kong_archive" の
+      // otelcol_receiver_refused_log_records_total に出る（ignore だとどこにも出ない。
+      // otelcol_processor_* は alloy_self_filter で GitLab に送っていないので、receiver 側の系列で見る）。
+      otelcol.processor.transform "kong_archive" {
+        error_mode = "propagate"
+        log_statements {
+          context = "resource"
+          statements = [
+            `set(attributes["gcp.project_id"], "${KONG_ARCHIVE_GCP_PROJECT}")`,
+          ]
+        }
+        log_statements {
+          context = "log"
+          statements = [
+            `set(attributes["gcp.log_name"], "${KONG_ARCHIVE_LOG_NAME}")`,
+          ]
+        }
+        output {
+          logs = [otelcol.processor.batch.kong_archive.input]
+        }
+      }
+      %{~ endif ~}
+
+      // 既定（200ms ごと）のままだと、S3 では Alloy の Pod ごとに秒間数回の PutObject になり、
+      // ログ量に関係なくリクエスト料金が積み上がる。60 秒か 2000 行のどちらか早い方でまとめる。
+      // 2000 は send_batch_size の既定。send_batch_max_size の既定は 3000 で、これを超える send_batch_size は
+      // 起動しない（Alloy v1.16 の文書。send_batch_max_size >= send_batch_size が要る）。
+      // Kong の 1 行 1〜2 KB で 1 回 4 MB 以下になる。
+      // まとめている間の行はメモリにだけあり、Alloy の再起動で失われる（test はベストエフォート）。
+      otelcol.processor.batch "kong_archive" {
+        timeout         = "60s"
+        send_batch_size = 2000
+        output {
+          logs = [
+            %{ if KONG_ARCHIVE_S3_BUCKET != "" ~}otelcol.exporter.awss3.kong_archive.input,%{~ endif ~}
+            %{ if KONG_ARCHIVE_GCP_PROJECT != "" ~}otelcol.exporter.otlphttp.kong_archive.input,%{~ endif ~}
+          ]
+        }
+      }
+
+      %{~ if KONG_ARCHIVE_S3_BUCKET != "" ~}
+      // experimental の部品（alloy.stabilityLevel を experimental に下げる。monitoring module が決める）。
+      // 認証は IRSA（ServiceAccount の eks.amazonaws.com/role-arn）。AWS SDK の既定の資格情報の連鎖が拾う。
+      // marshaler は body: Kong の 1 行をそのまま 1 行ずつ書く。Kong が JSON（file-log）で出していれば、Athena は
+      // JSON の SerDe でそのまま読める。test の proxy は file-log が入るまで nginx のテキスト形式で出すので、
+      // それまでは JSON の SerDe では読めない（file-log を足す別 MR が先: 。実機で確認済み）。
+      otelcol.exporter.awss3 "kong_archive" {
+        s3_uploader {
+          region                = "${KONG_ARCHIVE_S3_REGION}"
+          s3_bucket             = "${KONG_ARCHIVE_S3_BUCKET}"
+          s3_prefix             = "kong-access"
+          s3_partition_format   = "year=%Y/month=%m/day=%d/hour=%H"
+          s3_partition_timezone = "UTC"
+          compression           = "gzip"
+        }
+        marshaler {
+          type = "body"
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if KONG_ARCHIVE_GCP_PROJECT != "" ~}
+      // public-preview の部品（alloy.stabilityLevel を public-preview に下げる。monitoring module が決める）。
+      // 認証は Workload Identity（ServiceAccount の iam.gke.io/gcp-service-account）を Application Default Credentials で拾う。
+      otelcol.auth.google "kong_archive" {
+        project = "${KONG_ARCHIVE_GCP_PROJECT}"
+      }
+
+      // Telemetry API（OTLP）。otlphttp が /v1/logs を付ける。
+      otelcol.exporter.otlphttp "kong_archive" {
+        client {
+          endpoint = "https://telemetry.googleapis.com"
+          auth     = otelcol.auth.google.kong_archive.handler
+        }
+      }
+      %{~ endif ~}
+      %{~ endif ~}
+
+      // ============================================================
+      // メトリクス scrape
+      // ============================================================
+
+      // node-exporter（Node の CPU・メモリ・ディスク）
+      // ClusterIP Service 経由だと複数ノード構成で一部ノードのメトリクスが欠落するため
+      // Pod Discovery で全 node-exporter Pod を直接スクレイプする
+      discovery.kubernetes "node_exporter_pods" {
+        role = "pod"
+        namespaces {
+          names = ["monitoring"]
+        }
+        selectors {
+          role  = "pod"
+          label = "app.kubernetes.io/name=prometheus-node-exporter"
+        }
+      }
+
+      prometheus.scrape "node_exporter" {
+        targets         = discovery.kubernetes.node_exporter_pods.targets
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "node-exporter"
+        scrape_interval = "30s"
+        // node_exporter_pods も monitoring ns の全 node-exporter Pod を返すため、
+        // clustering が無いと各 Alloy Pod が全ノード分をスクレイプし、同一系列の
+        // データポイントがノード数ぶん remote_write される（ログ側と同じ型の重複）。
+        clustering { enabled = true }
+      }
+
+      // kube-state-metrics（Pod・Deployment 状態）
+      prometheus.scrape "kube_state_metrics" {
+        targets = [{
+          __address__ = "kube-state-metrics.monitoring.svc.cluster.local:8080",
+        }]
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "kube-state-metrics"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Alloy自身の自己観測メトリクス（otelcol_receiver_accepted_spans_total 等）
+      // DaemonSet の全 Pod が同一 config を実行するため、discovery.kubernetes で
+      // 全 Alloy Pod を検出すると各 Pod が他 Pod 分も含めて重複スクレイプしてしまう。
+      // 127.0.0.1 経由の self-scrape なら各 Pod が自分自身だけを 1 回スクレイプする。
+      prometheus.scrape "alloy_self" {
+        targets = [{
+          __address__ = "127.0.0.1:12345",
+        }]
+        forward_to      = [prometheus.relabel.alloy_self_filter.receiver]
+        job_name        = "alloy"
+        scrape_interval = "30s"
+      }
+
+      // Alloyの/metricsにはGo runtime（go_*, process_*）等も含まれ、DaemonSetのため
+      // Node数倍で転送量が増える。トレースサンプリング率の確認に必要な otelcol_receiver_*
+      // / otelcol_exporter_* 系だけkeepしてコストを抑える。
+      // cluster_node_peers は clustering の健全性を見る唯一のメトリクス。gossip が切れると
+      // ログの重複取り込みが黙って戻るため、1 ノードあたり 3 系列だけ追加で通す。
+      // staging の AlloyClusteringDegraded アラート
+      // （kubernetes/staging/charts/alertmanager/templates/prometheus-rules-infra.yaml）が
+      // このメトリクスだけを根拠にしている。keep から外すと同ファイルの
+      // AlloyClusterMetricsAbsent が発火して気づける（外したまま放置はできない）。
+      prometheus.relabel "alloy_self_filter" {
+        forward_to = [prometheus.relabel.metrics_forward.receiver]
+
+        // self-scrape は全 Pod が instance="127.0.0.1:12345" で衝突するため、
+        // Pod名を付与して区別する。
+        rule {
+          target_label = "pod"
+          replacement  = constants.hostname
+        }
+        rule {
+          source_labels = ["__name__"]
+          regex         = "otelcol_receiver_.*|otelcol_exporter_.*|otelcol_processor_probabilistic_sampler_.*|cluster_node_peers"
+          action        = "keep"
+        }
+      }
+
+
+      // ScalarDL（Ledger + Auditor）複数レプリカ対応 discovery
+      // 問題: headless Service の静的 IP を scrape すると DNS が返す先が1 Pod だけになり
+      //       複数レプリカ構成で他の Pod のメトリクスが取りこぼされる。
+      //       discovery.kubernetes で全 Pod を直接検出して解決する。
+      discovery.kubernetes "scalardl_pods" {
+        role = "pod"
+        namespaces {
+          names = ["scalardl"]
+        }
+        selectors {
+          role  = "pod"
+          label = "app.kubernetes.io/name in (scalardl-ledger,scalardl-audit)"
+        }
+      }
+
+      discovery.relabel "scalardl_pods" {
+        targets = discovery.kubernetes.scalardl_pods.targets
+
+        // Running 状態の Pod のみ対象
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // Pod IP:8080 でスクレイプ
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip"]
+          target_label  = "__address__"
+          replacement   = "$1:8080"
+        }
+
+        // /stats/prometheus エンドポイント
+        rule {
+          target_label = "__metrics_path__"
+          replacement  = "/stats/prometheus"
+        }
+
+        // job ラベルに app.kubernetes.io/name を使用（scalardl-ledger / scalardl-audit）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          target_label  = "job"
+        }
+      }
+
+      prometheus.scrape "scalardl" {
+        targets         = discovery.relabel.scalardl_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Kong Operator メトリクス（Operator コントローラー自体の状態）
+      prometheus.scrape "kong_operator" {
+        targets = [{
+          __address__ = "kong-operator-kong-operator-metrics.kong.svc.cluster.local:8080",
+        }]
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "kong-operator"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Kong DataPlane メトリクス（kong_http_requests_total 等のリクエストメトリクス）
+      // DataPlane Pod は gateway-operator.konghq.com/selector ラベルを持つ
+      discovery.kubernetes "kong_dataplane_pods" {
+        role = "pod"
+        namespaces {
+          names = ["kong"]
+        }
+        selectors {
+          role  = "pod"
+          label = "gateway-operator.konghq.com/selector"
+        }
+      }
+
+      discovery.relabel "kong_dataplane_pods" {
+        targets = discovery.kubernetes.kong_dataplane_pods.targets
+
+        // Running 状態の Pod のみ対象
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // Pod IP:8100 でスクレイプ（metrics ポート）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip"]
+          target_label  = "__address__"
+          replacement   = "$1:8100"
+        }
+      }
+
+      prometheus.scrape "kong_dataplane" {
+        targets         = discovery.relabel.kong_dataplane_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "kong"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Kyverno（ポリシー違反数・admission リクエスト）
+      // test は restrict-image-allowlist と require-labels を Audit にしているため、
+      // 違反しても Pod は起動する。メトリクスが無いと違反に気づけない。
+      discovery.kubernetes "kyverno_pods" {
+        role = "pod"
+        namespaces {
+          names = ["kyverno"]
+        }
+        // 4 コントローラのみ対象。ラベル無指定だと Helm hook Job
+        // (kyverno-migrate-resources 等、component=hooks) も引っかかり
+        // メトリクスを持たないため up=0 のノイズになる。
+        selectors {
+          role  = "pod"
+          label = "app.kubernetes.io/component in (admission-controller,background-controller,cleanup-controller,reports-controller)"
+        }
+      }
+
+      discovery.relabel "kyverno_pods" {
+        targets = discovery.kubernetes.kyverno_pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // Pod IP:8000 でスクレイプ（metrics ポート）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip"]
+          target_label  = "__address__"
+          replacement   = "$1:8000"
+        }
+      }
+
+      prometheus.scrape "kyverno" {
+        targets         = discovery.relabel.kyverno_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "kyverno"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // External Secrets Operator（Vault → K8s Secret の同期状況）
+      // 同期失敗を検知するために要る。ClusterSecretStore が
+      // InvalidProviderConfig のまま気づかない事故を防ぐ。
+      discovery.kubernetes "external_secrets_pods" {
+        role = "pod"
+        namespaces {
+          names = ["external-secrets"]
+        }
+        selectors {
+          role  = "pod"
+          label = "app.kubernetes.io/instance=external-secrets"
+        }
+      }
+
+      discovery.relabel "external_secrets_pods" {
+        targets = discovery.kubernetes.external_secrets_pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // Pod IP:8080 でスクレイプ（metrics ポート）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip"]
+          target_label  = "__address__"
+          replacement   = "$1:8080"
+        }
+      }
+
+      prometheus.scrape "external_secrets" {
+        targets         = discovery.relabel.external_secrets_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "external-secrets"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Loki（取り込み失敗・compactor の削除失敗。infra.loki のアラートの根拠）
+      // Loki を持たない環境（AWS test / GCP test）では discovery が空になるだけで害はない。
+      // single-binary の Pod だけを対象にする（gateway の nginx は 3100 を持たない）。
+      discovery.kubernetes "loki_pods" {
+        role = "pod"
+        namespaces {
+          names = ["monitoring"]
+        }
+        selectors {
+          role  = "pod"
+          label = "app.kubernetes.io/name=loki"
+        }
+      }
+
+      discovery.relabel "loki_pods" {
+        targets = discovery.kubernetes.loki_pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+          regex         = "single-binary"
+          action        = "keep"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // Pod IP:3100 でスクレイプ（http-metrics ポート）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip"]
+          target_label  = "__address__"
+          replacement   = "$1:3100"
+        }
+      }
+
+      prometheus.scrape "loki" {
+        targets         = discovery.relabel.loki_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "loki"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // Velero（バックアップ成功/失敗メトリクス）
+      prometheus.scrape "velero" {
+        targets = [{
+          __address__ = "velero.velero.svc.cluster.local:8085",
+        }]
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        job_name        = "velero"
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // ============================================================
+      // Pod アノテーション自動 discovery（マイクロサービス追加対応）
+      // 新しいマイクロサービスを追加するとき、Alloy の config は触らずに
+      // Pod / Deployment に以下アノテーションを付与するだけで自動スクレイプされる:
+      //
+      //   prometheus.io/scrape: "true"           # 必須: スクレイプ対象にする
+      //   prometheus.io/port:   "8080"           # 省略時: Pod の最初のコンテナポート
+      //   prometheus.io/path:   "/stats/prometheus"  # 省略時: /metrics
+      //
+      // 注意: scalardb / scalardl / node-exporter など上記の static scrape と
+      //       同じ Pod に annotation を付けると二重スクレイプになる。
+      //       静的設定から annotation ベースに移行する際は static scrape を削除すること。
+      // ============================================================
+      discovery.relabel "annotated_pods" {
+        targets = discovery.kubernetes.pods.targets
+
+        // prometheus.io/scrape: "true" の Pod のみ対象
+        rule {
+          source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+          regex         = "true"
+          action        = "keep"
+        }
+
+        // Running 状態の Pod のみ
+        rule {
+          source_labels = ["__meta_kubernetes_pod_phase"]
+          regex         = "Running"
+          action        = "keep"
+        }
+
+        // prometheus.io/port でポートを上書き（アノテーションがある場合のみ）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_ip", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
+          regex         = "(.+);(.+)"
+          replacement   = "$1:$2"
+          target_label  = "__address__"
+        }
+
+        // prometheus.io/path でメトリクスパスを上書き（アノテーションがある場合のみ）
+        rule {
+          source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_path"]
+          regex         = "(.+)"
+          target_label  = "__metrics_path__"
+        }
+
+        // job ラベル: namespace/app名
+        rule {
+          source_labels = ["__meta_kubernetes_namespace", "__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          separator     = "/"
+          target_label  = "job"
+        }
+      }
+
+      prometheus.scrape "annotated_pods" {
+        targets         = discovery.relabel.annotated_pods.output
+        forward_to      = [prometheus.relabel.metrics_forward.receiver]
+        scrape_interval = "30s"
+        clustering { enabled = true }
+      }
+
+      // メトリクスの送信先へルーティング
+      prometheus.relabel "metrics_forward" {
+        forward_to = [
+          %{ if PROMETHEUS_REMOTE_WRITE_URL != "" ~}prometheus.remote_write.local.receiver,%{~ endif ~}
+          %{ if GITLAB_OTLP_ENDPOINT != "" ~}otelcol.receiver.prometheus.gitlab.receiver,%{~ endif ~}
+        ]
+      }
+
+      // ============================================================
+      // OTel パイプライン（GitLab Observability 送信 or トレース処理が必要な場合のみ生成）
+      // ============================================================
+      %{~ if GITLAB_OTLP_ENDPOINT != "" || TEMPO_ENDPOINT != "" ~}
+
+      %{~ if GITLAB_OTLP_ENDPOINT != "" ~}
+      otelcol.receiver.prometheus "gitlab" {
+        output {
+          metrics = [otelcol.processor.k8sattributes.default.input]
+        }
+      }
+
+      otelcol.receiver.loki "gitlab" {
+        output {
+          logs = [otelcol.processor.k8sattributes.default.input]
+        }
+      }
+      %{~ endif ~}
+
+      // ============================================================
+      // OTLP 受信ポート（トレース受信 / Kong OTel プラグイン連携）
+      // gRPC: 4317 / HTTP: 4318
+      //
+      // 【DaemonSet + ClusterIP の問題と対処】
+      // Alloy は DaemonSet で動くため各 Node に 1 Pod ずつ存在する。
+      // Kong が ClusterIP Service（alloy-otlp.monitoring:4317）に送ると
+      // kube-proxy が別 Node の Alloy Pod にルーティングする可能性がある。
+      // その場合 k8sattributes がソース IP で Pod を引けずノード情報がずれる。
+      //
+      // 対処: Kong OTel プラグインのエンドポイントを NODE_IP:4317 にする。
+      // Kong Gateway の KongPlugin CRD に以下を設定すること:
+      //   config.endpoint: http://$(NODE_IP):4317
+      //   （NODE_IP は Pod の env で status.hostIP を downward API から注入）
+      // alloy-values.yaml の extraPorts で hostPort: 4317/4318 を有効化済み。
+      // ============================================================
+      %{~ if TEMPO_ENDPOINT != "" || ENABLE_KONG_OTEL ~}
+      otelcol.receiver.otlp "default" {
+        grpc {
+          endpoint = "0.0.0.0:4317"
+        }
+        http {
+          endpoint = "0.0.0.0:4318"
+        }
+        output {
+          %{ if ENABLE_KONG_OTEL ~}
+          metrics = [otelcol.processor.k8sattributes.default.input]
+          %{~ endif ~}
+          traces  = [otelcol.processor.probabilistic_sampler.default.input]
+          %{ if GITLAB_OTLP_ENDPOINT != "" ~}
+          logs    = [otelcol.processor.k8sattributes.default.input]
+          %{~ endif ~}
+        }
+      }
+
+      otelcol.processor.probabilistic_sampler "default" {
+        sampling_percentage = ${floor(TRACES_SAMPLING_RATE * 100)}
+        output {
+          traces = [otelcol.processor.k8sattributes.default.input]
+        }
+      }
+      %{~ endif ~}
+
+      // k8s メタデータ付与（k8s.namespace.name / k8s.pod.name など）
+      otelcol.processor.k8sattributes "default" {
+        extract {
+          metadata = [
+            "k8s.namespace.name",
+            "k8s.pod.name",
+            "k8s.node.name",
+            "k8s.deployment.name",
+          ]
+        }
+
+        output {
+          // metrics: GitLab 送信時 OR Kong OTel メトリクス受信時に転送が必要
+          // ENABLE_KONG_OTEL=true かつ GITLAB が空の場合、この行がないと Kong メトリクスがここで消える
+          %{ if GITLAB_OTLP_ENDPOINT != "" || ENABLE_KONG_OTEL ~}
+          metrics = [otelcol.processor.transform.default.input]
+          %{~ endif ~}
+          %{ if GITLAB_OTLP_ENDPOINT != "" ~}
+          logs    = [otelcol.processor.transform.default.input]
+          %{~ endif ~}
+          %{ if TEMPO_ENDPOINT != "" || GITLAB_OTLP_ENDPOINT != "" ~}
+          traces  = [otelcol.processor.transform.default.input]
+          %{~ endif ~}
+        }
+      }
+
+      // k8s.cluster.name と cloud.provider を、この OTel パイプラインを通るシグナルに付与する。
+      // クラスタ名は AWS / GCP とも "my-infra-<env>-cluster" でクラウド名を含まないため、
+      // 同じ GitLab Observability に相乗りすると k8s.cluster.name だけでは環境を区別できない。
+      // cloud.provider（OTel セマンティック規約）で分離する。
+      //
+      // 付与されないもの: metrics_forward から prometheus.remote_write.local へ直接流れる分と、
+      // loki.process から loki.write.local へ流れる分。どちらもこの processor を通らない。
+      // クラスタ内 Prometheus / Loki は相乗りしないため切り分けには不要。
+      otelcol.processor.transform "default" {
+        error_mode = "ignore"
+
+        // metric_statements: GitLab 送信時 OR Kong OTel メトリクス受信時（どちらでも cluster.name 付与が必要）
+        %{~ if GITLAB_OTLP_ENDPOINT != "" || ENABLE_KONG_OTEL ~}
+        metric_statements {
+          context = "resource"
+          statements = [
+            `set(attributes["k8s.cluster.name"], "${CLUSTER_NAME}")`,
+            `set(attributes["cloud.provider"], "${CLOUD_PROVIDER}")`,
+          ]
+        }
+        %{~ endif ~}
+
+        %{~ if GITLAB_OTLP_ENDPOINT != "" ~}
+        log_statements {
+          context = "resource"
+          statements = [
+            `set(attributes["k8s.cluster.name"], "${CLUSTER_NAME}")`,
+            `set(attributes["cloud.provider"], "${CLOUD_PROVIDER}")`,
+          ]
+        }
+        %{~ endif ~}
+
+        %{~ if TEMPO_ENDPOINT != "" || GITLAB_OTLP_ENDPOINT != "" ~}
+        trace_statements {
+          context = "resource"
+          statements = [
+            `set(attributes["k8s.cluster.name"], "${CLUSTER_NAME}")`,
+            `set(attributes["cloud.provider"], "${CLOUD_PROVIDER}")`,
+          ]
+        }
+        %{~ endif ~}
+
+        output {
+          %{ if GITLAB_OTLP_ENDPOINT != "" || ENABLE_KONG_OTEL ~}
+          metrics = [
+            %{ if GITLAB_OTLP_ENDPOINT != "" ~}otelcol.processor.batch.gitlab_metrics.input,%{~ endif ~}
+            %{ if ENABLE_KONG_OTEL && PROMETHEUS_REMOTE_WRITE_URL != "" ~}otelcol.exporter.prometheus.kong_metrics.input,%{~ endif ~}
+          ]
+          %{~ endif ~}
+          %{ if GITLAB_OTLP_ENDPOINT != "" ~}
+          logs    = [otelcol.processor.batch.gitlab_logs.input]
+          %{~ endif ~}
+          // traces: Tempo と GitLab の両方が設定されていれば両方に送る
+          %{ if TEMPO_ENDPOINT != "" || GITLAB_OTLP_ENDPOINT != "" ~}
+          traces = [
+            %{ if TEMPO_ENDPOINT != "" ~}otelcol.processor.batch.traces.input,%{~ endif ~}
+            %{ if GITLAB_OTLP_ENDPOINT != "" ~}otelcol.processor.batch.gitlab_traces.input,%{~ endif ~}
+          ]
+          %{~ endif ~}
+        }
+      }
+
+      %{~ if ENABLE_KONG_OTEL && PROMETHEUS_REMOTE_WRITE_URL != "" ~}
+      // Kong OTel プラグイン経由のメトリクス（OTLP 形式）を Prometheus remote_write に変換して転送する。
+      // otelcol.receiver.otlp → k8sattributes → transform → ここ → prometheus.remote_write.local
+      otelcol.exporter.prometheus "kong_metrics" {
+        forward_to = [prometheus.remote_write.local.receiver]
+      }
+      %{~ endif ~}
+
+      %{~ if GITLAB_OTLP_ENDPOINT != "" ~}
+      otelcol.processor.batch "gitlab_metrics" {
+        output {
+          metrics = [otelcol.exporter.otlphttp.gitlab.input]
+        }
+      }
+
+      otelcol.processor.batch "gitlab_logs" {
+        output {
+          logs = [otelcol.exporter.otlphttp.gitlab.input]
+        }
+      }
+
+      // トレースが届くのは otelcol.receiver.otlp がある場合（TEMPO_ENDPOINT か ENABLE_KONG_OTEL）だけ
+      otelcol.processor.batch "gitlab_traces" {
+        output {
+          traces = [otelcol.exporter.otlphttp.gitlab.input]
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if TEMPO_ENDPOINT != "" ~}
+      otelcol.processor.batch "traces" {
+        output {
+          traces = [
+            otelcol.exporter.otlp.tempo.input,
+            %{~ if PROMETHEUS_REMOTE_WRITE_URL != "" ~}
+            otelcol.connector.spanmetrics.default.input,
+            %{~ endif ~}
+          ]
+        }
+      }
+      %{~ endif ~}
+
+      %{~ if TEMPO_ENDPOINT != "" && PROMETHEUS_REMOTE_WRITE_URL != "" ~}
+      // NOTE: spanmetrics はサンプリング後のスパンのみ集計するため、calls_total 等の絶対値は
+      //       実トラフィックの TRACES_SAMPLING_RATE 倍になる（例: 30% なら ~3.3x 過少計上）。
+      //       エラー率などの比率は正確。exemplar の trace_id は必ず Tempo に存在するため、
+      //       Metrics→Traces ジャンプはリンク切れしない。ダッシュボードに注記を入れること。
+      otelcol.connector.spanmetrics "default" {
+        namespace = "traces_spanmetrics"
+        dimension { name = "http.method" }
+        dimension { name = "http.status_code" }
+        histogram {
+          explicit {
+            buckets = ["2ms", "10ms", "50ms", "100ms", "250ms", "500ms", "1s", "2s", "5s", "10s"]
+          }
+        }
+        exemplars {
+          enabled = true
+        }
+        output {
+          metrics = [otelcol.exporter.otlphttp.spanmetrics.input]
+        }
+      }
+
+      // otelcol.exporter.prometheus 経由では exemplar が欠落するため（Alloy 未サポート）、
+      // Prometheus の OTLP エンドポイント（otlp-write-receiver）に直接送ることで exemplar を保持する。
+      otelcol.exporter.otlphttp "spanmetrics" {
+        client {
+          endpoint = "${PROMETHEUS_REMOTE_WRITE_URL_BASE}/api/v1/otlp"
+          tls {
+            insecure = true
+          }
+        }
+      }
+      %{~ endif ~}
+
+      %{~ endif ~}
+      // OTel パイプライン ここまで

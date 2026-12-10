@@ -1,0 +1,8 @@
+# AWS（EKS）test 環境向け追加 values。values.yaml → values-db-postgresql-aws.yaml →
+# values-test.yaml の後に重ねて適用する（extra_values_files で渡す）。
+#
+# nodeSelector は EKS の node group が付与する node-role ラベルを指す。
+# values-test.yaml は 3 クラウドで共有するため、クラウド固有のラベルはこのファイルに置く。
+scalardbCluster:
+  nodeSelector:
+    node-role: app

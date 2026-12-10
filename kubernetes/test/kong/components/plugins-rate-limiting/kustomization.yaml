@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# 全ルートに掛かる rate-limiting。AWS の test だけが読む。GCP の test は読まない
+# （GCP は全ルートに上限を掛ける理由が無く、k6 の負荷試験・e2e が 429 で落ちるのを避けるため）。
+# GCP でも要るようになったら overlays/gcp の components に足し、scripts/check-kong-kustomize.sh の GCP の集合にも足す。
+# ⚠️ 外してもクラスタからは消えない（kubectl apply -k は prune しない）。外す MR の apply 後チェックリストに
+#    kubectl delete kongclusterplugin rate-limiting を入れること。
+
+# 適用の段階ラベル example.io/apply-stage: plugins を各マニフェストに付ける（理由と 2 段の適用は components/plugins/kustomization.yaml）。
+
+resources:
+  - rate-limiting.yaml

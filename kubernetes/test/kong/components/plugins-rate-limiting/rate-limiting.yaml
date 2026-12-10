@@ -1,0 +1,31 @@
+# KongClusterPlugin: rate-limiting（グローバル適用・cluster-scoped・OSS）
+# 全トラフィックへのデフォルト上限として設定する。
+# policy: local は DataPlane の Pod ごとに数えるので、実効の上限は 100 回/分 × Pod 数。AWS は replicas を指定して
+# いない（Kong Operator の既定。台数は kubectl get deploy -n kong で見る）。
+# AWS の test だけが読む（overlays/aws）。GCP の test は読まない: GCP の全ルートに上限を掛ける理由が無く、
+# k6 の負荷試験・e2e が 429 で落ちるのを避けるため。GCP でも要るようになったら overlays/gcp の components に
+# ../../components/plugins-rate-limiting を足し、scripts/check-kong-kustomize.sh の GCP の集合にも足すこと
+# （GCP は HPA で 1〜2 台なので、実効は 100〜200 回/分の間で揺れる）。
+# AWS で負荷試験・e2e が 429 になったら、この上限が原因かをまず疑う。
+# 試験のために外すときは、overlays/aws/kustomization.yaml の components からこの component を外す。
+# 手で kubectl delete しても、次の apply -k（AWS 版の setup スクリプト phase6）で戻る。外した MR を apply した
+# あとはクラスタに残るので、kubectl delete kongclusterplugin rate-limiting も要る。
+# labels.global: "true" で KIC が全ルートに自動適用する（旧 KongPluginBinding Global を置換）。
+#
+# ⚠️ rate-limiting-advanced（Enterprise。グローバル適用）を足すときは、これと二重にかかるので
+#    どちらかに寄せること（staging は advanced のみで OSS 版は持たない）。test の rate-limiting-advanced は
+#    どこにも適用されていなかったので削除した。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: rate-limiting
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: rate-limiting
+config:
+  minute: 100
+  policy: local

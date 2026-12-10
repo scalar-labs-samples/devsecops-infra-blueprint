@@ -1,0 +1,110 @@
+# Staging環境: 全コントローラを 2 レプリカで起動（system node min=2 固定により安全）
+# values-test.yaml は staging/kubernetes/main.tf では使用しない。
+# このファイルが extra_values_files として単独で渡されるため nodeSelector も含めること。
+
+# system nodegroup min=2 固定（2026-06 対応済み）。
+# admissionController は required anti-affinity で各ノードに 1 pod ずつ配置するため
+# ノード障害時も残り 1 pod でリクエストを処理できる。
+#
+# 以前は failurePolicy: Ignore を意図して `webhooksFailurePolicy: Ignore` を設定していたが、
+# このキーは kyverno chart（3.4.4/3.8.2 とも）に存在せず no-op だった（Helm は
+# values.schema.json を持たないため未知キーでもエラーにならない）。
+# 実質ずっと Fail（デフォルト）で運用されており、それで問題が出ていないため、
+# 本番と同じ Fail 運用として追認し設定自体を削除した。
+# Ignore にしたい場合は features.forceFailurePolicyIgnore.enabled: true が正しいキー。
+# （chart バージョン変遷の経緯は values.yaml / main.tf の関連コメントも参照）
+
+admissionController:
+  replicas: 2
+  nodeSelector:
+    node-role: system
+  # 実測は 10m 未満だが chart 既定は 100m。system プール 2 台では予約過多で
+  # rolling update が入らなくなるため下げる（CPU limit は無いのでバーストは制限されない）。
+  container:
+    resources:
+      requests:
+        cpu: 25m
+  # maxSurge: 0 / maxUnavailable: 1 で rolling update デッドロックを防ぐ
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: admission-controller
+            app.kubernetes.io/instance: kyverno
+
+backgroundController:
+  replicas: 2
+  nodeSelector:
+    node-role: system
+  resources:
+    requests:
+      cpu: 25m
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: background-controller
+            app.kubernetes.io/instance: kyverno
+
+cleanupController:
+  replicas: 2
+  nodeSelector:
+    node-role: system
+  resources:
+    requests:
+      cpu: 25m
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  # ここだけ preferred。required だと候補が system 2台に限られ、片方が満杯・もう片方に
+  # 相方がいる状態で永久 Pending になる（発生）。同居を許せば descheduler の
+  # RemoveDuplicates が次サイクルで分散し直す。admission/background/reports は
+  # 停止時の影響が大きいため required のまま。
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: cleanup-controller
+              app.kubernetes.io/instance: kyverno
+
+reportsController:
+  replicas: 2
+  nodeSelector:
+    node-role: system
+  resources:
+    requests:
+      cpu: 25m
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/component: reports-controller
+            app.kubernetes.io/instance: kyverno
+
+# existingImagePullSecrets はここには書かない。Secret を作るモジュール
+# （modules/kubernetes/kyverno-registry-credentials）と ON/OFF が連動しないと、
+# 存在しない Secret を参照して image 検証が error になるため、
+# environments/aws/staging/kubernetes/main.tf から image_pull_secret_name で渡している。

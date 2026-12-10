@@ -1,0 +1,31 @@
+kind: Gateway
+apiVersion: gateway.networking.k8s.io/v1
+metadata:
+  name: kong
+  namespace: kong
+spec:
+  gatewayClassName: kong
+  listeners:
+    # Test環境はHTTPのみ。Staging以降はTLS (HTTPS:443) + cert-manager連携を追加すること
+    # listener の hostname は設定しない。KGO 2.2.0 は port が異なるリスナー同士でも
+    # hostname が同値だと HostnameConflict と誤判定して Gateway が Accepted=False に
+    # なるため、staging も同じく未指定にしている。
+    # ホスト名は Kyverno の inject-httproute-hostname が HTTPRoute に注入する。
+    # restrict-httproute-hostname は test では Audit（記録のみ）、拒否するのは staging。
+    #
+    # allowedRoutes: 既定は Same（kong namespace の HTTPRoute しか attach できない）。
+    #   アプリ namespace 所有の HTTPRoute を許可するため、ラベルセレクタに変更する。
+    #   アプリ側は自分の namespace に example.io/kong-gateway: "true" を貼れば接続できる
+    #   （中央のこの設定は不変。セルフサービス）。
+    #   ラベル付与は Terraform の kubernetes_namespace のみで行うこと。
+    #   kong namespace 自身は意図的にラベル未付与（HTTPRoute はアプリ ns 所有を徹底する）。
+    #   3クラウド共通。クラウド分岐を持ち込まないこと。
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              example.io/kong-gateway: "true"

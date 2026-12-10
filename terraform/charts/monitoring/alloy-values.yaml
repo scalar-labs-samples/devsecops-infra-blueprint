@@ -1,0 +1,81 @@
+alloy:
+  # DaemonSet 全 Pod でスクレイプターゲットを分担し、重複スクレイプを防ぐ。
+  # Pod 同士が gossip で調整し、各ターゲットを1 Pod だけが担当する。
+  clustering:
+    enabled: true
+
+  # ClusterIP Service に OTLP ポートを公開する。
+  # controller.extraPorts（下記）はコンテナの hostPort 設定のみ。
+  # alloy.extraPorts が Service の ports に追加される。
+  # internalTrafficPolicy: Local と組み合わせて、Kong が送ったトレースを
+  # 同一 Node の Alloy Pod に確実にルーティングする（k8sattributes のノード情報ずれ防止）。
+  extraPorts:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+  # Vault → ExternalSecret → K8s Secret 経由でトークンを注入
+  # Secret の登録手順: kubectl exec -n vault vault-0 -- vault kv put secret/<env>/gitlab-observability token="<PAT>"
+  extraEnv:
+    - name: GITLAB_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: gitlab-observability-secret
+          key: token
+          optional: true  # Secret が存在しない環境（Staging 等）でも Pod を起動可能にする
+
+service:
+  # internalTrafficPolicy: Local で、クライアント（Kong Pod）と同一 Node の
+  # Alloy DaemonSet Pod にルーティングする。
+  # Alloy は全 Node に必ず 1 Pod 存在するため Local でも接続が切れない。
+  internalTrafficPolicy: Local
+
+controller:
+  type: daemonset
+  # DaemonSet Pod は担当ノード固定で他ノードに逃げられないため、CPU が埋まったノードでは
+  # 永久に Pending になる。internalTrafficPolicy: Local のため 1 ノード欠けても送信が失敗する。
+  priorityClassName: system-node-critical
+  # app/scalar ノード（workload-type=*:NoSchedule taint）にも Alloy を配置する。
+  # internalTrafficPolicy: Local により全ノードに Alloy が必要なため。
+  tolerations:
+    - key: workload-type
+      operator: Equal
+      value: app
+      effect: NoSchedule
+    - key: workload-type
+      operator: Equal
+      value: scalar
+      effect: NoSchedule
+  # hostPort: 将来の NODE_IP 直接アクセス用に残す（現在は使用しない）。
+  # Kong → Alloy の経路は alloy.extraPorts + internalTrafficPolicy: Local で実現。
+  extraPorts:
+    - name: otlp-grpc
+      containerPort: 4317
+      hostPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      containerPort: 4318
+      hostPort: 4318
+      protocol: TCP
+
+# otelcol.processor.k8sattributes が Pod メタデータを読むために必要
+rbac:
+  create: true
+  extraRules:
+    - apiGroups: [""]
+      resources: ["pods", "namespaces", "nodes"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["apps"]
+      resources: ["replicasets", "deployments", "daemonsets", "statefulsets"]
+      verbs: ["get", "list", "watch"]

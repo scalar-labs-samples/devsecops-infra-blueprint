@@ -1,0 +1,41 @@
+# KongClusterPlugin: bot-detection（グローバル適用・OSS）
+# API 層の WAF。入口の WAF はアプリを知らなくても分かる攻撃を止め、Kong はアプリと利用者を知らないと
+# 判定できないものを止める。
+# User-Agent で攻撃ツール・スキャナーを 403 で弾く。
+#
+# 組み込みのルール（uap-core 由来）は検索エンジン等のクローラー向けで、攻撃ツールは masscan と
+# WhatWeb しか含まない。deny に攻撃ツールを足す（zgrab / libredtail-http は GCP test の Kong に
+# 実際に届いたもの）。
+#
+# 組み込みのルールは Go-http-client / okhttp / axios / aws-sdk など正規の HTTP クライアントも弾く。
+# allow で戻すのは、いま Kong を通ると分かっている呼び出し元だけにする:
+#   - Go-http-client: staging の EKS kube-apiserver が kubectl の OIDC 認証で Keycloak の
+#     discovery / JWKS を公開 URL から取りに来る（infra 層の kube_apiserver_oidc.issuer_url）。
+#     Go 標準の HTTP クライアントの既定の User-Agent（Go-http-client/1.1 か /2.0）だけを完全一致で通す
+#     staging の Kong のログでは Go-http-client/2.0（AWS 管理の IP 2 つから discovery）。
+#     1.1 も通すのは、Kong 側で HTTP/2 が使えなくなったときに kubectl の OIDC を壊さないため
+# 戻していないクライアント（okhttp / axios / Python-urllib / aws-sdk など）でアプリの API を
+# 叩くことになったら、その時点で呼び出し元をコメントに書いて allow に足す。
+#
+# allow は deny と組み込みのルールより先に評価される（handler.lua の examine_agent）。
+# 完全一致にしているのは、部分一致だと "sqlmap/1.8 Go-http-client/1.1" のように名前を
+# 足すだけで deny をすり抜けるため。それでも次は止まらない:
+#   - User-Agent を偽装したツール
+#   - 既定の Go-http-client のまま動く Go 製のスキャナー
+#   - User-Agent ヘッダーが無いリクエスト（プラグインは何もしない）
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: bot-detection
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: bot-detection
+config:
+  allow:
+    - '^Go-http-client/[12]\.[01]$'
+  deny:
+    - '(?i)(sqlmap|nikto|nuclei|zgrab|masscan|nmap|libredtail|gobuster|dirbuster|wpscan|ffuf|feroxbuster|hydra|acunetix|netsparker|openvas|w3af|whatweb|zmeu)'

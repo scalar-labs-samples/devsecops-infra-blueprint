@@ -1,0 +1,14 @@
+# Kong Operator AKS 用 affinity オーバーライド
+# values.yaml の node-role: app（AWS Karpenter 用カスタムラベル）を
+# AKS ノードプールの予約ラベルで上書きする。
+# 長期的には modules/azure/kubernetes-cluster に node_labels を追加して
+# AWS/GCP と同じ node-role: app に揃える別 MR で対応する（kyverno と同方針）。
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.azure.com/agentpool
+              operator: In
+              values:
+                - app

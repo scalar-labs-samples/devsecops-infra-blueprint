@@ -1,0 +1,5 @@
+apiVersion: v2
+name: vpa
+description: VerticalPodAutoscaler オブジェクトの一覧。VPA 本体と CRD は入れない（GCP は GKE 組み込み、AWS は上流 chart）。
+type: application
+version: 0.1.0

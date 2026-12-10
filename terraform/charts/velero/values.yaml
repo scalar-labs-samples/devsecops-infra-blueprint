@@ -1,0 +1,67 @@
+# ============================================================
+# Velero Helm values（vmware-tanzu/velero）- 共通設定
+# ============================================================
+# テンプレート変数:
+#   SCHEDULE - バックアップスケジュール（cron 形式）
+#   TTL      - バックアップ保持期間（例: 168h0m0s）
+#
+# ストレージバックエンド固有の設定（オブジェクトストア・プラグイン・認証情報）は
+# values-storage-{backend}.yaml に分離する（現状 s3 のみ。追加時は同じ形で新規作成すること）。
+#
+# バックアップ対象: 全 Namespace の K8s リソース + Volume（CSI スナップショット経由）
+
+configuration:
+  # CSI スナップショット（Kubernetes 標準 VolumeSnapshot API）を使用。
+  # クラウド固有のスナップショット API ではなく Kubernetes 標準 API を使うためマルチクラウド対応が容易
+  features: EnableCSI
+
+  # ファイルシステムバックアップ（Restic/Kopia）は不要。
+  # Volume のバックアップは CSI スナップショット経由で取得する。
+  defaultVolumesToFsBackup: false
+
+# レガシーの VolumeSnapshotLocation（クラウド固有スナップショット API を直接叩く旧方式）は
+# CSI スナップショット移行により不使用（既存 PV が全て CSI 経由であることを
+# 確認済み）。false にしないと chart のデフォルト（provider が空文字の
+# VolumeSnapshotLocation リソース）が残ってしまう。
+snapshotsEnabled: false
+
+serviceAccount:
+  server:
+    create: true
+    name: velero
+    # Workload Identity 系の annotation（AWS IRSA 等）は Terraform の dynamic set ブロックで注入される
+
+schedules:
+  daily-full-backup:
+    disabled: false
+    schedule: "${SCHEDULE}"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: "${TTL}"
+      includedNamespaces:
+        - '*'
+      # 復元すると残骸の CR が同名衝突を起こし cert-manager の自動更新が永久に止まる
+      # https://cert-manager.io/docs/devops-tips/backup/
+      excludedResources:
+        - certificaterequests.cert-manager.io
+        - orders.acme.cert-manager.io
+        - challenges.acme.cert-manager.io
+      storageLocation: default
+
+nodeSelector:
+  node-role: system
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Test 環境は Grafana Alloy でスクレイプするため ServiceMonitor 不要
+# Staging は values-staging.yaml で ServiceMonitor を有効化して kube-prometheus-stack に収集させる
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false

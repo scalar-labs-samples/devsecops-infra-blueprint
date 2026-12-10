@@ -1,0 +1,12 @@
+# GCP の全環境で共通の値だけ置く。projectID は環境 root が set_values で渡す。
+
+global:
+  cspPricingApiKey:
+    useDefaultApiKey: true
+
+finopsagent:
+  agent:
+    kubecost:
+      # 未設定だと Spot ノードが on-demand 単価で計算される。
+      spotLabel: "cloud.google.com/gke-spot"
+      spotLabelValue: "true"

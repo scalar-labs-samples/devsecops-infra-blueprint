@@ -1,0 +1,94 @@
+# 全クラウド共通の設定。クラウド固有の対象と上書きは values-<cloud>.yaml に書く。
+# 設計: docs/gcp/design/policy-and-scaling.md（VPA）
+
+# どちらも Terraform が渡す。enabledNamespaces の対象だけを描画し、skippedNamespaces（無効な add-on）の
+# 対象は描画しない（namespace が無く release ごと namespace not found で落ちるため）。
+# どちらにも無い namespace の対象は render で落とす（Terraform 側の対応表の足し忘れを黙って通さない）。
+# この fail と重複の fail は apply 時にしか評価されない（helm provider は plan で描画しない）。
+# plan 時は modules/kubernetes/vpa の terraform_data.guard が同じ検査をする。
+enabledNamespaces: []
+skippedNamespaces: []
+
+# 全 VPA 共通の既定。対象ごとに updateMode / controlledResources / min/maxAllowed を上書きできる。
+defaults:
+  # 新しく入れるクラウドは Off（推奨値を出すだけ）で始める。
+  # InPlaceOrRecreate に上げるのは values-<cloud>.yaml の defaults で行い、ここは Off のまま残す。
+  updateMode: "Off"
+  # 上流の既定は 2。GKE 1.35.2+ の既定（1）と揃えて両クラウドで同じ意味にする。
+  minReplicas: 1
+  # limits は chart の値のまま残す（OOMKilled の条件を変えない。
+  controlledValues: RequestsOnly
+  controlledResources: [cpu, memory]
+  minAllowed:
+    cpu: 10m
+    memory: 32Mi
+  maxAllowed:
+    cpu: "1"
+    memory: 2Gi
+
+# キーが VPA の名前。同じ namespace の同じ kind/name を 2 つの対象で指すと render で失敗する
+# （1 つの Pod に VPA を 2 つ当てた挙動は未定義）。
+# class は docs/gcp/design/policy-and-scaling.md の分類（A〜F）。VPA のラベル example.io/vpa-class にも出す
+# （kubectl get vpa -A -l example.io/vpa-class=B で分類ごとに絞れる）。
+#
+# 対象外（ここに書かない）:
+# - kube-system とクラウドが持つ namespace（GKE の gke-*・gmp-system）
+# - Kong DataPlane（kong/dataplane-kong-*）: 名前がランダムなので、Kyverno で VPA を作る予定
+targets:
+  # A. 状態を持たないコントローラ
+  kyverno-background-controller: { class: A, namespace: kyverno, kind: Deployment }
+  kyverno-cleanup-controller: { class: A, namespace: kyverno, kind: Deployment }
+  kyverno-reports-controller: { class: A, namespace: kyverno, kind: Deployment }
+  external-secrets: { class: A, namespace: external-secrets, kind: Deployment }
+  kube-state-metrics: { class: A, namespace: monitoring, kind: Deployment }
+  velero: { class: A, namespace: velero, kind: Deployment }
+  kong-operator-controller-manager:
+    class: A
+    namespace: kong
+    kind: Deployment
+    targetName: kong-operator-kong-operator-controller-manager
+
+  # B. admission webhook のサーバ（failurePolicy: Fail）。作り直しに落ちると webhook が止まる。
+  # staging では 2 replica + PDB を置いてから InPlaceOrRecreate にする。
+  kyverno-admission-controller:
+    class: B
+    namespace: kyverno
+    kind: Deployment
+    # webhook の時間切れ調査（スコープ 6）が終わるまで、CPU を今の requests より下げさせない。
+    minAllowed: { cpu: 100m }
+  external-secrets-webhook: { class: B, namespace: external-secrets, kind: Deployment }
+
+  # C. 証明書の発行など、たまにしか動かないもの。requests が無いと BestEffort で in-place resize できない。
+  external-secrets-cert-controller: { class: C, namespace: external-secrets, kind: Deployment }
+
+  # D. DaemonSet。推奨値は全ノードで 1 つ。
+  alloy:
+    class: D
+    namespace: monitoring
+    kind: DaemonSet
+    # サイドカーは対象外。
+    extraContainerPolicies:
+      - containerName: config-reloader
+        mode: "Off"
+  node-exporter:
+    class: D
+    namespace: monitoring
+    kind: DaemonSet
+    targetName: node-exporter-prometheus-node-exporter
+
+  # E. 状態を持つもの（単独）
+  vault: { class: E, namespace: vault, kind: StatefulSet }
+
+  # F. JVM。ヒープは memory の limits の割合で決まり、requests の推奨値は当てにならないので CPU だけ動かす。
+  keycloak-keycloakx:
+    class: F
+    namespace: auth
+    kind: StatefulSet
+    controlledResources: [cpu]
+  scalardb-cluster-node:
+    class: F
+    namespace: scalardb
+    kind: Deployment
+    controlledResources: [cpu]
+    # ライセンス上、Pod あたり 2vCPU が上限。
+    maxAllowed: { cpu: "2" }

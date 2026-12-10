@@ -1,0 +1,26 @@
+# Keycloak Helm Chart (Codecentric keycloakx)
+# registry.bitnami.com がこの環境のDNSで解決不可のため公式イメージを使用
+# Chart: codecentric/keycloakx
+# Image: quay.io/keycloak/keycloak
+
+image:
+  repository: quay.io/keycloak/keycloak
+  tag: "26.5.5"  # keycloakx chart 7.1.9 の appVersion に対応。chart バージョンを上げる際は合わせて更新すること
+  pullPolicy: IfNotPresent
+
+# proxy/http 設定は args で指定（TLS は Kong / L4 LB で終端）
+args:
+  - start
+  - --proxy-headers=xforwarded
+  - --http-enabled=true
+  - --hostname-strict=false
+
+http:
+  relativePath: "/"
+
+service:
+  type: ClusterIP
+  httpPort: 80
+
+ingress:
+  enabled: false

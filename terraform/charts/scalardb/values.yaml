@@ -1,0 +1,38 @@
+# ScalarDB Cluster Helm Chart version: 1.10.4
+# 環境共通設定
+
+scalardbCluster:
+  image:
+    repository: "ghcr.io/scalar-labs/scalardb-cluster-node-byol-premium"
+    tag: "3.17.3"
+
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 500m      # Test環境はスケジューリング優先で小さめに設定
+      memory: 4Gi
+    limits:
+      cpu: "2"       # ライセンス上限（ScalarDB のソフトウェア制限に合わせる）
+      memory: 4Gi
+
+  # nodeSelector は環境・クラウドごとに異なるため values-staging.yaml / values-{aws,gcp,azure}.yaml に定義する
+
+  # scalardbClusterNodeProperties（文字列）は Helm が丸ごと上書きするため values-{env}.yaml に集約する
+  # ※ extraVolumes 等のリスト/マップ型は集約対象外（values-db-*.yaml の値がそのまま残る）
+
+  # Vault の ExternalSecret が作成する K8s Secret から認証情報を環境変数として渡す
+  # キー名は Helm chart の規約に従う（SCALAR_DB_USERNAME / SCALAR_DB_PASSWORD 等）
+  secretName: "scalardb-secret"
+
+  # TLS は Test 環境では無効（TODO(Staging): cert-manager で有効化する）
+  tls:
+    enabled: false
+
+  # Prometheus メトリクス用 ServiceMonitor
+  # serviceMonitorSelectorNilUsesHelmValues: false により monitoring namespace の Prometheus が収集する
+  prometheusRule:
+    enabled: true
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring

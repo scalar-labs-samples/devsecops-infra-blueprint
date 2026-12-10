@@ -1,0 +1,35 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 第2段（Konnect 接続）。C-2（Vault + ClusterSecretStore）完了済みのため
+# components/konnect を読み込む。Konnect 側の Control Plane 名は AWS と揃えると
+# 同じ Control Plane に相乗りするため control-plane-patch.yaml で my-infra-gcp-test を入れる。
+resources:
+  - ../../base
+
+# プラグイン。3 つの component すべてを読む（AWS と同じ集合）。plugins-otel は Alloy が前提で、
+# GCP test の monitoring（terraform/environments/gcp/test/kubernetes/terraform.tfvars の helm_charts.monitoring）は有効。
+components:
+  - ../../components/konnect
+  - ../../components/plugins
+  - ../../components/plugins-enterprise
+  - ../../components/plugins-otel
+
+# target: を書かず、patch ファイル自身の apiVersion/kind/name で対象を決める。
+# target: 形式は対象がどれにも当たらなくても kustomize が黙って patch を捨てて exit 0 に
+# なるが、この形式は未マッチで exit 1 になるため CI で検出できる。
+# 入口 LB の Service kong-edge（Terraform）は、DataPlane の Pod の labels（base の podTemplateSpec.metadata.labels）で Pod を選ぶ。
+# ここに Pod の labels を触る patch（inline を含む）を足すと scripts/check-kong-edge-selector.sh が落ちる（検査は base しか読まないので、
+# patch 側で止めている。見ない形はスクリプト冒頭）。
+# 足すときは同じ MR でその検査を描画結果を見る形に直す。
+patches:
+  - path: control-plane-patch.yaml
+  - path: openid-connect-issuer-patch.yaml
+  - path: gateway-configuration-ingress-patch.yaml
+  - path: gateway-configuration-hpa-patch.yaml
+  - path: gateway-configuration-trusted-ips-patch.yaml
+    target:
+      group: gateway-operator.konghq.com
+      version: v2beta1
+      kind: GatewayConfiguration
+      name: kong-configuration

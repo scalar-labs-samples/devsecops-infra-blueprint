@@ -1,0 +1,274 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-falco
+# policies/exceptions/falco.yaml だけを載せる（skip がこの例外から来たと言えるように、1 テスト 1 例外）。
+# app/ は例外の外の pass・fail のケース。範囲外の capability か hostPath を足すと、例外ごと外れる（2 本とも fail）。
+policies:
+- ../../pod-security-baseline/disallow-capabilities.yaml
+- ../../pod-security-baseline/disallow-host-path.yaml
+exceptions:
+- ../../exceptions/falco.yaml
+resources:
+- resources.yaml
+results:
+- policy: disallow-capabilities
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-capabilities
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco
+  kind: DaemonSet
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-host-root
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-sys-admin
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-capabilities
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-host-root-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-pod
+  kind: Pod
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-sys-admin-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - falco/falco-host-root
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-sys-admin
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-host-root-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - falco/falco-sys-admin-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-other-image
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-other-image-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-other-image
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-other-image-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-shell-args
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-shell-args-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-shell-args
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-shell-args-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-program-output
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-program-output-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-other-subcommand
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-other-subcommand-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-program-output
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-program-output-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-other-subcommand
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-other-subcommand-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-extra-flag
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falcoctl-extra-flag-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-extra-flag
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falcoctl-extra-flag-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-default-engines
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - falco/falco-default-engines-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-default-engines
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - falco/falco-default-engines-pod
+  kind: Pod
+  result: fail

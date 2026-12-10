@@ -1,0 +1,19 @@
+# KongClusterPlugin: prometheus（グローバル適用・cluster-scoped）
+# 全トラフィックのメトリクスを収集する。config 変更不要。
+# labels.global: "true" で KIC が全ルートに自動適用する（旧 KongPluginBinding Global を置換）。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: prometheus
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: prometheus
+config:
+  status_code_metrics: true
+  latency_metrics: true
+  bandwidth_metrics: true
+  upstream_health_metrics: true

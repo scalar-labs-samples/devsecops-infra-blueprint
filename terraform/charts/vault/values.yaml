@@ -1,0 +1,11 @@
+# 全環境共通の設定をここに書く
+# 環境固有の設定は values-<env>.yaml に書く（例: values-staging.yaml）
+
+# ============================================================
+# Vault CSI Provider
+# ============================================================
+# 使わない。Vault → K8s Secret は ESO に一本化した。
+# chart の既定も false だが、既定が変わっても vault-csi-provider DaemonSet（hostPath を使う）が
+# 全ノードに常駐しないよう明示する。
+csi:
+  enabled: false

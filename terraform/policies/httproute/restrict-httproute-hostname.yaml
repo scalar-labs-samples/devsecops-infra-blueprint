@@ -1,0 +1,44 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-httproute-hostname
+  annotations:
+    policies.kyverno.io/title: HTTPRoute の hostname を割り当てサブドメインに限定
+    policies.kyverno.io/category: Kong Gateway
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      HTTPRoute の hostname を、その namespace の example.io/subdomain ラベルが示す <subdomain>.base_domain に限定し、他アプリのサブドメイン詐称を防ぐ。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    # Kong 共有 Gateway に attach し得る namespace だけ。全 HTTPRoute に当てると他 Gateway 向けのルートまで止める。
+    namespaceSelector:
+      matchLabels:
+        example.io/kong-gateway: "true"
+    resourceRules:
+    - apiGroups: ["gateway.networking.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["httproutes"]
+  variables:
+  # テスト用の値。module が base_domain で置き換える。
+  - name: baseDomain
+    expression: "'example.com'"
+  - name: assignedSubdomain
+    expression: namespaceObject.metadata.?labels[?'example.io/subdomain'].orValue('')
+  - name: hostnames
+    expression: object.spec.?hostnames.orValue([])
+  validations:
+  # hostnames が空だと下の all() が素通りし、ワイルドカードリスナーの catch-all になる。
+  - expression: size(variables.hostnames) > 0
+    message: HTTPRoute には spec.hostnames の指定が必須です（未指定はワイルドカードリスナーの catch-all になり他アプリを横取りし得るため）。
+  - expression: variables.assignedSubdomain != ''
+    message: この namespace には example.io/subdomain ラベル（割り当てサブドメイン）が未設定です。Terraform の kubernetes_namespace で example.io/kong-gateway と合わせて付与してください。
+  - expression: >-
+      variables.hostnames.all(h, h == variables.assignedSubdomain + '.' + variables.baseDomain)
+    messageExpression: >-
+      'HTTPRoute の hostname は割り当てサブドメイン ' + variables.assignedSubdomain + '.' + variables.baseDomain + ' でなければなりません（namespace ラベル example.io/subdomain で割り当て）。'

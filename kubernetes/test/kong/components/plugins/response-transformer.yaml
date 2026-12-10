@@ -1,0 +1,26 @@
+# KongClusterPlugin: response-transformer（グローバル適用・OSS）
+# API 層の WAF。上流が返す X-Powered-By / Server を応答から消し、上流のソフトウェアと版を外に出さない。
+#
+# このプラグインが消すのは上流の応答に付いたヘッダーだけ。Kong 自身の Server: kong/<版> と
+# Via: 1.1 kong/<版> は、これで上流の Server を消しても Kong が付け直す（3.14 で実測）。Kong が自分で返す
+# 400 / 403 / 413 の Server も同じ。これらは DataPlane の env KONG_HEADERS から server_tokens を外して消す
+# （kubernetes/test/kong/base/gateway-configuration.yaml）。
+# 消さないのは X-Kong-*（latency_tokens と X-Kong-Request-Id）。X-Kong-Response-Latency は「Kong が返した
+# 応答か、上流まで届いたか」の切り分けに使っている。
+# 手順書が使っているのは X-Kong-* だけで、Via / Server は使っていない。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: response-transformer
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: response-transformer
+config:
+  remove:
+    headers:
+      - X-Powered-By
+      - Server

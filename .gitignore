@@ -1,0 +1,24 @@
+.terraform/
+terraform/modules/**/.terraform.lock.hcl
+terraform-design.md
+.claude/
+.context/
+# plan ファイルは変数値をそのまま含む（sensitive 指定でも中身は入る）。
+# TF_VAR_vault_bootstrap_token を設定して plan すると root token が入るため、
+# 深さに依らず確実に無視する。旧パターン terraform/environments/*/tfplan は
+# 1 階層しか一致せず、aws/test/kubernetes/tfplan 等が漏れていた。
+tfplan
+*.tfplan
+terraform/environments/*/errored.tfstate
+terraform/environments/*/application_*/
+CLAUDE.md
+
+# AWS 版の setup スクリプトの入力（実値）。setup-test.env.example のみコミットする
+scripts/setup-test.env
+
+# .gitlab-ci.yml の .tf_roots_collect が走査結果を書くファイル（CI の artifact 用）。
+# .seen / .orphans は同ブロックの作業ファイルで、異常終了で残りうるので接尾辞ごと無視する。
+.tf-roots.txt*
+
+# tflint --init が落とすプラグインバイナリ（CI では cache 経由・リポジトリには入れない）
+.tflint.d/

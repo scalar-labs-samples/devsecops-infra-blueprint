@@ -1,0 +1,13 @@
+# Azure（AKS）test 環境固有設定。values.yaml → values-db-postgresql-azure.yaml →
+# values-test.yaml の後に重ねて適用する（extra_values_files で渡す）。
+#
+# nodeSelector は AKS の agentpool ラベル。values-test.yaml は 3 クラウドで共有するため
+# クラウド固有のラベルを持たせない前提で、ここが唯一の定義になる。
+# ⚠️ 3 クラウドでラベルが違う間は values-test.yaml に nodeSelector を戻さないこと。
+# 戻すと Helm のマップ合成で node-role と agentpool の両方が残り、打ち消し専用ファイルが再び要る。
+# AKS ノードプールに node-role ラベルが付き 3 クラウドとも同じ値になったら、
+# その時点で共有ファイルへ戻してよい。
+
+scalardbCluster:
+  nodeSelector:
+    kubernetes.azure.com/agentpool: app

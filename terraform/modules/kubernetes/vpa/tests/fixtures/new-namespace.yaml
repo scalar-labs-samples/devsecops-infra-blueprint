@@ -1,0 +1,3 @@
+# 対応表に行の無い namespace の対象（足し忘れ）。
+targets:
+  foo-controller: { class: A, namespace: foo, kind: Deployment }

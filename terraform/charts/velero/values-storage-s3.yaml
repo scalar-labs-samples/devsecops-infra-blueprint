@@ -1,0 +1,32 @@
+# ============================================================
+# Velero - ストレージバックエンド: AWS S3 + EBS CSI
+# ============================================================
+# テンプレート変数:
+#   BUCKET_NAME    - S3 バケット名（環境ごとに異なる）
+#   REGION         - S3 バケットの AWS リージョン（object_storage.config.region の素通し）
+#   PLUGIN_VERSION - velero-plugin-for-aws バージョン（Velero 本体と互換性のあるバージョンを指定）
+#
+# velero-plugin-for-aws は Object Store（backupStorageLocation 用の S3 アクセス）機能を提供する。
+# Volume Snapshotter 機能（EBS スナップショット API の直接操作）は
+# CSI スナップショット移行により不要になったため、
+# volumeSnapshotLocation は設定しない（既存 PV が全て CSI 経由であることを確認済み）。
+
+initContainers:
+  - name: velero-plugin-for-aws
+    image: velero/velero-plugin-for-aws:${PLUGIN_VERSION}
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+configuration:
+  backupStorageLocation:
+    - name: default
+      provider: aws
+      bucket: ${BUCKET_NAME}
+      config:
+        region: ${REGION}
+
+# IRSA を使用するため静的クレデンシャルファイルは不要
+# useSecret: false にしないと AWS_SHARED_CREDENTIALS_FILE が設定されて IRSA より先に評価される
+credentials:
+  useSecret: false

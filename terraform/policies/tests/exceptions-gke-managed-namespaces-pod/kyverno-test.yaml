@@ -1,0 +1,684 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-gke-managed-namespaces-pod
+# policies/exceptions/gke-managed-namespaces.yaml だけを載せる（skip がこの例外から来たと言えるように、1 テスト 1 例外）。
+# app/ は例外の外の pass・fail のケース。GKE が入れる namespace は全部外れ、EKS の namespace は外れない。
+policies:
+- ../../pod-security-baseline/disallow-capabilities.yaml
+- ../../pod-security-baseline/disallow-host-namespaces.yaml
+- ../../pod-security-baseline/disallow-host-path.yaml
+- ../../pod-security-baseline/disallow-host-ports.yaml
+- ../../pod-security-baseline/disallow-host-process.yaml
+- ../../pod-security-baseline/disallow-privileged-containers.yaml
+- ../../pod-security-baseline/disallow-proc-mount.yaml
+- ../../pod-security-baseline/disallow-selinux.yaml
+- ../../pod-security-baseline/restrict-seccomp.yaml
+- ../../pod-security-baseline/restrict-sysctls.yaml
+- ../../checks/require-labels.yaml
+- ../../checks/restrict-image-allowlist.yaml
+exceptions:
+- ../../exceptions/gke-managed-namespaces.yaml
+resources:
+- resources.yaml
+results:
+- policy: disallow-capabilities
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-capabilities
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-capabilities
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-capabilities
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-capabilities
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-namespaces
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-namespaces
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-ports
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-ports
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-process
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-process
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-process
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-process
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-process
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-process
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-process
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-process
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-process
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-process
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-process
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-privileged-containers
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-privileged-containers
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-privileged-containers
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-privileged-containers
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-privileged-containers
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-privileged-containers
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-privileged-containers
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-privileged-containers
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-privileged-containers
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-privileged-containers
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-privileged-containers
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-proc-mount
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-proc-mount
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-proc-mount
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-proc-mount
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-proc-mount
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-proc-mount
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-proc-mount
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-proc-mount
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-proc-mount
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-proc-mount
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-proc-mount
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-selinux
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-selinux
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-selinux
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-selinux
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-selinux
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: disallow-selinux
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-selinux
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-selinux
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-selinux
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-selinux
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: disallow-selinux
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-seccomp
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-seccomp
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: restrict-seccomp
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-seccomp
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-seccomp
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-seccomp
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-seccomp
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: restrict-seccomp
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-seccomp
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-seccomp
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-seccomp
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-sysctls
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-sysctls
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: restrict-sysctls
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-sysctls
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-sysctls
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-sysctls
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-sysctls
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: restrict-sysctls
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-sysctls
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-sysctls
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-sysctls
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: require-labels
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: require-labels
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: require-labels
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: require-labels
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: require-labels
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: require-labels
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: require-labels
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: require-labels
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: require-labels
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: require-labels
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: require-labels
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-image-allowlist
+  resources:
+  - amazon-guardduty/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-image-allowlist
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: restrict-image-allowlist
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: restrict-image-allowlist
+  resources:
+  - gmp-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-image-allowlist
+  resources:
+  - kube-system/violate-all
+  kind: DaemonSet
+  result: skip
+- policy: restrict-image-allowlist
+  resources:
+  - amazon-guardduty/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-image-allowlist
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: restrict-image-allowlist
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: restrict-image-allowlist
+  resources:
+  - gmp-system/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-image-allowlist
+  resources:
+  - gke-managed-cim/violate-all-pod
+  kind: Pod
+  result: skip
+- policy: restrict-image-allowlist
+  resources:
+  - kube-system/violate-all-pod
+  kind: Pod
+  result: skip

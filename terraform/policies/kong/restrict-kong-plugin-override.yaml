@@ -1,0 +1,45 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-kong-plugin-override
+  annotations:
+    policies.kyverno.io/title: 全ルート一律の Kong の検査をルートで上書きする設定の検出
+    policies.kyverno.io/category: Kong Gateway
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      bot-detection・injection-protection・request-size-limiting・response-transformer は kubernetes/test/kong/components/plugins/・kubernetes/staging/base/kong/plugins/ の
+      グローバルな KongClusterPlugin が全ルートに掛ける検査（API 層の WAF。）。同じ種別のプラグインを
+      KongPlugin としてルートに付ける（konghq.com/plugins 注釈）と、Kong はルート側だけを実行し、そのルートではグローバルの
+      検査が外れる。アプリの namespace が作る KongPlugin と、グローバルでない・名前が種別と違う KongClusterPlugin を検出する。
+      既定は Audit で、止めるのは tfvars の policy_failure_actions で Enforce にした環境だけ。Audit では PolicyReport に出るだけで作れてしまう。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    # HTTPRoute 系と違い namespace では絞らない。KongPlugin はアプリの namespace のものが対象で、
+    # KongClusterPlugin は cluster スコープ（namespaceSelector は当たらない）。
+    resourceRules:
+    - apiGroups: ["configuration.konghq.com"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["kongplugins", "kongclusterplugins"]
+  # 対象は「全ルートに一律で掛ける検査」の 4 本。種別を足すとき（plugins/ にグローバルな検査を足したとき）は、
+  # ここの一覧と apply-kong.sh の KONG_WAF_PLUGINS を両方直す（突き合わせる検査は無いので、手で揃える）。rate-limiting のように
+  # ルートごとに値を変える使い方がありうるものは含めない。
+  # 通るのは「グローバルな KongClusterPlugin で、名前が種別と同じ」ものだけ。metadata.name の一致を求めるのは、
+  # 別名のグローバルを足して同じ種別を二重に定義するのを防ぐため。このポリシーは config を見ないので、
+  # 同名の KongClusterPlugin の config を弱める更新は通る（それは GitOps のレビューで見る）。
+  validations:
+  - expression: >-
+      !has(object.plugin) ||
+      !(object.plugin in ['bot-detection', 'injection-protection', 'request-size-limiting', 'response-transformer']) ||
+      (object.kind == 'KongClusterPlugin' &&
+       object.metadata.name == object.plugin &&
+       object.metadata.?labels[?'global'].orValue('') == 'true')
+    message: >-
+      bot-detection・injection-protection・request-size-limiting・response-transformer は kubernetes/test/kong/components/plugins/・kubernetes/staging/base/kong/plugins/ の
+      グローバルな KongClusterPlugin（名前は種別と同じ・labels.global: "true"）だけが持つべきです。ルートに付ける
+      KongPlugin にすると、そのルートではグローバルの検査が外れます。

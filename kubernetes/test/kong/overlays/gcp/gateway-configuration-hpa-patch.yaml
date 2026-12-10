@@ -1,0 +1,37 @@
+# GCP test の DataPlane に HPA（CPU）を付ける。
+# KGO が GatewayConfiguration の scaling.horizontal から HPA を作る。
+#
+# DataPlane の VPA は未導入。Kyverno を上げた後に、memory だけを動かすものを
+# terraform/charts/vpa の生成ポリシーで足す。HPA の CPU 使用率は「使用量 ÷ requests」なので、
+# VPA に CPU を持たせると取り合いになる。
+#
+# base でなくここに置くのは、AWS test に metrics-server が無く、HPA が指標を読めないため。
+# AWS test に metrics-server を入れたら base に移す。
+#
+# averageUtilization は requests(250m) 基準で、発火点は 250m×70%=175m/Pod。
+# staging（kubernetes/staging/base/kong/gateway-config.yaml）と同じ指標・閾値にそろえ、replica だけ 1〜2 にする。
+# ContainerResource を使うのも staging と同じ（proxy 以外のコンテナが増えても分母が崩れない）。
+#
+# app プールは Spot の 1 台まで（terraform/environments/gcp/test/infra/terraform.tfvars の
+# total_max_node_count = 1）なので、2 replica になっても同じノードに載り、ノードは増えない。
+# 上限を上げるなら maxReplicas もあわせて見直す。
+apiVersion: gateway-operator.konghq.com/v2beta1
+kind: GatewayConfiguration
+metadata:
+  name: kong-configuration
+  namespace: kong
+spec:
+  dataPlaneOptions:
+    deployment:
+      scaling:
+        horizontal:
+          minReplicas: 1
+          maxReplicas: 2
+          metrics:
+            - type: ContainerResource
+              containerResource:
+                name: cpu
+                container: proxy
+                target:
+                  type: Utilization
+                  averageUtilization: 70

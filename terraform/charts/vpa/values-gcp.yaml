@@ -1,0 +1,23 @@
+# GCP test では Pod を再起動せずに requests を書き換え、できなければ作り直す。
+# 分類 B（webhook のサーバ、1 replica）も含む。作り直しに落ちると webhook が止まる（kyverno は約 30 秒、
+# 実測）ので、1 replica のまま上げてよいのは test だけ。staging は 2 replica + PDB が前提。
+defaults:
+  updateMode: "InPlaceOrRecreate"
+
+# GCP だけにある対象（snapshot-controller は GCP の Velero 構成、kubecost は GCP test のみ導入）。
+# Helm の values はマップ同士ならキー単位で重なるので、共通の targets に足すだけでよい。
+targets:
+  snapshot-controller: { class: A, namespace: snapshot-controller, kind: Deployment }
+
+  # kubecost（GCP test のみ）。名前は release 名 kubecost 由来。
+  kubecost-finopsagent: { class: A, namespace: kubecost, kind: Deployment }
+  kubecost-frontend: { class: A, namespace: kubecost, kind: Deployment }
+  kubecost-local-store: { class: A, namespace: kubecost, kind: Deployment }
+  # StatefulSet だが PVC を持たない（useEmptyDir）ので、作り直しの影響は A と同じ。
+  kubecost-aggregator:
+    class: A
+    namespace: kubecost
+    kind: StatefulSet
+    # 今の requests が 3Gi で共通の 2Gi を超える。共通値のままだと使用量に関係なく 2Gi に下げられる。
+    # limit（4Gi）に揃え、下げるかは推奨値に任せる。
+    maxAllowed: { memory: 4Gi }

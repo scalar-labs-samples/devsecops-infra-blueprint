@@ -1,0 +1,68 @@
+# KongClusterPlugin: injection-protection（グローバル適用・Enterprise）
+# API 層の WAF。入口が L4 の NLB だった間は WAF を付けられず、この検査が唯一の足切りだった。入口を L7 にして
+# WAF を付けた後も残す（入口の WAF が止めるのはアプリを知らなくても分かる攻撃で、アプリと利用者を知らないと
+# 判定できないものは Kong で止める）。
+#
+# パス・クエリに攻撃文字列を含むリクエストを 400 で弾く。判定は js（XSS）と custom_injections だけ。
+# 組み込みの sql / sql_low_sensitivity は使わない。値に or / update / delete / insert を含むだけで
+# 弾き、sql はパラメーター名にも当たる（Keycloak のログイン送信 ?execution=... が 400 になる。
+# PromQL の "... or vector(0)" も 400。GCP test で実測）。代わりに SQL インジェクションの型を狙い撃つ。
+#
+# 独自ルールは攻撃に特有の形（SQL の文脈・数字の引数・`../` の 2 回以上の連続）まで要求し、
+# LogQL の |= "sleep(1)"、PromQL の handler=~"/api/../.*"、自由文の "student union select committee"、
+# SQL のコメント "'stg' -- note" などは通す。それでも次は止める（正規の URL に出たらルールを直す）:
+#   引用符の直後の --・#・/*（間に空白が無いもの）、値の先頭や ;,(=+*/- の直後の sleep(数字、
+#   union select の後に数字・null・*・引用符・「名前,」「名前(」「名前 from」が続くもの
+# 入れ子の繰り返し（(a|b.*c)+ の形）は書かない。照合が打ち切られるとそのルールは黙って通し、
+# 前に無害な文字列を足すだけで後ろの攻撃もすり抜ける（GCP test で実測。ログにも出ない）。
+# 先読み・後読み（(?=  (?!  (?<=  (?<!）とアトミックグループ（(?>）も書かない。DataPlane（PCRE）は受け付けるが
+# Konnect が拒否し、Konnect への同期が止まる（staging で実測）。後方参照など、Konnect が拒否する書き方はほかにもある。
+#
+# locations は path_and_query だけ。body はログインフォームのパスワード、headers は
+# Cookie やトークンを含み、誤検知で正規の利用者を止めるため対象にしない。
+# そのため body・headers 経由の攻撃と、ここに無い型（コマンド注入など）は通る。誤検知を避けて
+# 絞った形（../ が 1 段だけ、二重エンコードの %252e%252e や ..;/ のような別表現、引用符と
+# コメント記号の間に空白があるもの、SQL の文脈の無い sleep( など）も通る。
+#
+# priority は 1007。openid-connect（1050）より後に動くので、OIDC 付きのルートでは未ログインの
+# 攻撃リクエストに Keycloak への 302 が返る（弾くのはログイン後）。
+# admission webhook を通過させるため konghq.com/skip-validation: "true" ラベルが必要。
+#
+# Enterprise プラグイン。test の DataPlane は components/konnect で Konnect に繋がり
+# ライセンスを受け取っているので、Konnect 接続だけが前提の components/plugins に置く（Konnect に繋がない overlay は
+# components/konnect と一緒にこの component も外すこと）。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: injection-protection
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+    konghq.com/skip-validation: "true"
+plugin: injection-protection
+config:
+  injection_types:
+    - js
+  locations:
+    - path_and_query
+  custom_injections:
+    - name: sql_union_select
+      regex: '(?i)union(?:\s|\+|%20|/\*[^*]*\*/)+(?:all(?:\s|\+|%20|/\*[^*]*\*/)+)?select(?:\s|\+|%20|/\*[^*]*\*/)+(?:\d|null\b|@|\*|''|"|\(|[\w.]+(?:\s|\+|%20)*(?:,|\(|(?:\s|\+|%20)from\b))'
+    - name: sql_quoted_tautology
+      regex: "(?i)'\\s*(or|and)\\s+('[^']*'|\\d+)\\s*=\\s*('[^']*'?|\\d+)"
+    - name: sql_numeric_tautology
+      regex: '(?i)\b(or|and)\s+\d+\s*=\s*\d+\b'
+    - name: sql_stacked_query
+      regex: '(?i);\s*(?:(?:drop|truncate|alter|create)\s+(?:table|database|schema|user|index|view|procedure|function)\b|delete\s+from\b|insert\s+into\b|update\s+\S+\s+set\b|exec(?:ute)?\s+(?:xp_|sp_|master\.)|shutdown\b|select\s)'
+    - name: sql_comment_after_quote
+      regex: "'(--|#|/\\*)"
+    - name: sql_time_based
+      regex: '(?i)(?:^|\b(?:and|or|xor|select|if|when|then)\b|[;,(=+*/-])\s*(?:sleep|pg_sleep)\s*\(\s*\d|\bbenchmark\s*\(\s*\d+\s*,|waitfor\s+delay\s'
+    - name: path_traversal
+      regex: '(?i)(?:\.\.|%2e%2e|\.%2e|%2e\.)(?:/|%2f|%5c|\\)(?:\.\.|%2e%2e|\.%2e|%2e\.)(?:/|%2f|%5c|\\(?:[^"]|$))'
+    - name: php_wrapper
+      regex: '(?i)(php://|allow_url_include|auto_prepend_file)'
+  enforcement_mode: block

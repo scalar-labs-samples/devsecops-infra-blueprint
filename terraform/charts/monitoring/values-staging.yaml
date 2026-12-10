@@ -1,0 +1,8 @@
+# Staging環境: Grafana Alloy 差分設定
+# alloy-values.yaml（全環境共通）の上に重ねて適用される。
+#
+# Staging は GitLab Observability を使用しないため GITLAB_TOKEN Secret 参照を削除する。
+# alloy-values.yaml の extraEnv を空リストで上書きすることで Secret が存在しなくても
+# Alloy Pod が起動できるようにする。
+alloy:
+  extraEnv: []

@@ -1,0 +1,21 @@
+# Test環境: コスト優先のため各コンポーネント1レプリカ
+
+admissionController:
+  replicas: 1
+  nodeSelector:
+    node-role: system
+
+backgroundController:
+  replicas: 1
+  nodeSelector:
+    node-role: system
+
+cleanupController:
+  replicas: 1
+  nodeSelector:
+    node-role: system
+
+reportsController:
+  replicas: 1
+  nodeSelector:
+    node-role: system

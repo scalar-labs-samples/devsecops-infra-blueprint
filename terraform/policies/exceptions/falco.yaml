@@ -1,0 +1,67 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: falco
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/description: >-
+      Falco（modern_ebpf）は CAP_BPF 等とホストのソケット・/proc 等の hostPath で動く。
+      例外はポリシー単位でかかるので、足す capability と hostPath を chart 9.2.2 が使う範囲に限る。
+      範囲の外（SYS_ADMIN など）を足した Pod は例外から外れ、ポリシーに止められる。
+      ラベルは書く側が付けられるので、image も falco と falcoctl（ルールを取るサイドカー）に、動かす実行ファイルも両者の本体に限る。
+      chart を上げて capability か hostPath が増えたら、ここに足さないと Pod が拒否される。
+    example.io/issue: "docs/gcp/design/policy-and-scaling.md"
+    example.io/chart: falco@9.2.2
+spec:
+  policyRefs:
+  - name: disallow-capabilities
+    kind: ValidatingPolicy
+  - name: disallow-host-path
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: falco-pods
+    expression: >-
+      object.metadata.namespace == 'falco' &&
+      object.metadata.?labels['app.kubernetes.io/name'].orValue('') == 'falco'
+  # autogen は例外にはかからないので、Pod と Pod を持つ kind（DaemonSet 等）の両方から spec を引く。
+  - name: images-are-falco
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          c.image.startsWith('docker.io/falcosecurity/falco:') || c.image.startsWith('docker.io/falcosecurity/falco@') ||
+          c.image.startsWith('docker.io/falcosecurity/falcoctl:') || c.image.startsWith('docker.io/falcosecurity/falcoctl@')))
+  - name: capabilities-within-chart
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          c.?securityContext.?capabilities.?add.orValue([]).all(cap,
+            cap in ['BPF', 'PERFMON', 'SYS_PTRACE', 'SYS_RESOURCE'])))
+  # chart 9.2.0 からソケットは親ディレクトリで載る。values で containerd の CRI ソケットだけにしたので /run/containerd だけを許す
+  # （既定の /var/run 等を戻すと、ここで止まる）。chart に readOnly の設定が無く、ディレクトリごと書ける形で載る。
+  # ソケットに繋げれば containerd を操作できるので、ソケット 1 つだった 9.0.0 から実質の権限は増えない。
+  - name: host-paths-within-chart
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        s.?volumes.orValue([]).all(v, !has(v.hostPath) || v.hostPath.path in [
+          '/run/containerd',
+          '/boot', '/lib/modules', '/usr', '/etc', '/sys/kernel', '/proc']))
+  # falco の image には sh があり、ENTRYPOINT が無い（CMD /usr/bin/falco）ので args がそのまま実行される。
+  # chart は falco に args [/usr/bin/falco]、falcoctl（ENTRYPOINT /usr/bin/falcoctl）に artifact install / follow を渡す。
+  # command の差し替えを許さず、args も両方 chart と同じものに限る（falco は -o program_output.* を足すと
+  # alert のたびに任意のコマンドが動き、falcoctl はフラグで取得元・書き込み先を変えられるため、全体を見る）。
+  - name: entrypoint-within-chart
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          !has(c.command) &&
+          (c.image.startsWith('docker.io/falcosecurity/falcoctl:') || c.image.startsWith('docker.io/falcosecurity/falcoctl@') ?
+            c.?args.orValue([]) in [['artifact', 'install', '--log-format=json'], ['artifact', 'follow', '--log-format=json']] :
+            size(c.?args.orValue([])) == 0 || c.args == ['/usr/bin/falco'])))

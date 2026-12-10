@@ -1,0 +1,96 @@
+# クラウド共通の GatewayConfiguration。ここにクラウド固有の annotation や
+# spec.extensions（KonnectExtension 参照）を書かないこと。
+# クラウド差は overlays/<cloud>/gateway-configuration-ingress-patch.yaml に閉じる。
+#
+# TODO: CLIができたらenvironment.yamlから自動生成予定
+# image: kong/kong-gateway:3.14
+kind: GatewayConfiguration
+apiVersion: gateway-operator.konghq.com/v2beta1
+metadata:
+  name: kong-configuration
+  namespace: kong
+spec:
+  dataPlaneOptions:
+    network:
+      services:
+        ingress:
+          type: LoadBalancer
+          # Cluster（既定）だと LB が Kong の居ないノードにも配り、転送時の SNAT で送信元が
+          # ノード IP に化ける（GCP test で 30 回中 10 回）。ip-restriction が間欠的に外れる。
+          # passthrough LB は X-Forwarded-For を付けないので trusted_ips では取り戻せない。
+          # 3クラウド共通（消えても apply は通り、IP 制限だけが黙って効かなくなる）。
+          externalTrafficPolicy: Local
+    deployment:
+      podTemplateSpec:
+        metadata:
+          # Kyverno require-labels。app は KGO が付けて selector に使うので書かない。
+          labels:
+            # 入口 LB の Service（kong-edge）が Pod を選ぶセレクタ。
+            # KGO が付ける app と gateway-operator.konghq.com/selector は値が生成値で、Terraform から固定値で書けない。
+            # gateway.networking.k8s.io/gateway-name（値 kong）は固定だが operator 2.2.0 からで、版に依存する（kong-edge の main.tf）。
+            # staging の base/kong/gateway-config.yaml と同じキー・値。
+            # overlay / component でこの labels を patch するなら、scripts/check-kong-edge-selector.sh は落ちる。描画結果を見る形に直す（検査は base しか読まない）。
+            app.kubernetes.io/component: dataplane
+            team: infra
+            env: test
+        spec:
+          nodeSelector:
+            node-role: app
+          containers:
+            - name: proxy
+              image: kong/kong-gateway:3.14
+              env:
+                # KIC が DataPlane の Admin API に 8444 番で接続するために必要。
+                # これが無いと Gateway の ControlPlaneReady が解決せず HTTPRoute が反映されない。
+                # Admin API 用の Service と NetworkPolicy（kong-operator からのみ許可）は
+                # KGO が自動生成するため外部には露出しない。
+                # 3クラウド共通（落とすと分かりにくい形で壊れるため overlay 側に置かない）。
+                - name: KONG_ADMIN_LISTEN
+                  value: "0.0.0.0:8444 ssl"
+                # 既定の off だと opentelemetry プラグインがスパンを作らず、トレースが 1 本も出ない。
+                # 値は staging（kubernetes/staging/base/kong/gateway-config.yaml）と揃える。
+                # 間引きは Alloy の traces_sampling_rate で行う。
+                - name: KONG_TRACING_INSTRUMENTATIONS
+                  value: "all"
+                - name: KONG_TRACING_SAMPLING_RATE
+                  value: "1.0"
+                # staging（kubernetes/staging/base/kong/gateway-config.yaml）と同じ値・同じ理由。
+                # request-size-limiting の上限をプラグインだけに任せると、Content-Length の無い本文は
+                # 最後まで受け取ってから 413 になる。allowed_payload_size（MB）を変えるときはここも変える。
+                - name: KONG_NGINX_PROXY_CLIENT_MAX_BODY_SIZE
+                  value: "10m"
+                # Kong 自身の Server / Via（版を含む）を消し、X-Kong-* は残す。値が無効だと DataPlane が起動しない。
+                - name: KONG_HEADERS
+                  value: "latency_tokens,X-Kong-Request-Id"
+                # proxy の標準アクセスログ（nginx のテキスト形式）を止める。file-log プラグイン
+                # （plugins/file-log.yaml）が同じ内容を JSON で /dev/stdout に出すので、
+                # 二重に出さない。値は staging（kubernetes/staging/base/kong/gateway-config.yaml）と揃える。
+                # 3クラウド共通（クラウド差ではないので overlay 側に置かない）。
+                - name: KONG_PROXY_ACCESS_LOG
+                  value: "off"
+                # 入口が L7 LB（ALB / Cloud の Application LB）になったときに利用者の送信元 IP を
+                # X-Forwarded-For から取るための設定。REAL_IP の 2 つは LB ができる前に
+                # 入れても今の動きは変わらない（keepalive は今の接続にも今すぐ効く。下）: いまは接続元（クライアント自身）が trusted_ips に入らないので、
+                # X-Forwarded-For は読まれず接続元がそのまま送信元になる。
+                # KONG_TRUSTED_IPS はクラウドで値が違うので base に書かず、overlays/<cloud> が足す。
+                # 末尾から信用する IP を飛ばし、最初の信用しない IP を送信元にする。
+                # クライアントが自分で付けた X-Forwarded-For は採らない。
+                - name: KONG_REAL_IP_HEADER
+                  value: "X-Forwarded-For"
+                - name: KONG_REAL_IP_RECURSIVE
+                  value: "on"
+                # 下流の keepalive（今は NLB → Kong にも効く。NLB のアイドルは 350 秒で、NLB が流れを切った後も
+                # Kong は最大 3610 秒ソケットを持つ。接続数・メモリへの影響は小さいと見ているが未測定）。
+                # LB → Kong の keepalive。LB 側のアイドルタイムアウト（ALB は既定 60 秒のままにせず、
+                # aws_lb で idle_timeout = 3600 を明示する / GCP は 600 秒固定）より長くする。
+                # Kong が先に閉じると LB が 502 を返す。
+                # 3 クラウド共通の値。
+                - name: KONG_NGINX_PROXY_KEEPALIVE_TIMEOUT
+                  value: "3610s"
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "1Gi"

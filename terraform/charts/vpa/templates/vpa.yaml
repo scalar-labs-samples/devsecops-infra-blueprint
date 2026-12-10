@@ -1,0 +1,42 @@
+{{- $seen := dict -}}
+{{- range $name, $t := .Values.targets }}
+{{- if not (or (has $t.namespace $.Values.enabledNamespaces) (has $t.namespace $.Values.skippedNamespaces)) }}
+{{- fail (printf "VPA の対象 %s の namespace %s が enabledNamespaces にも skippedNamespaces にもありません。Terraform の vpa_target_namespaces に行を足してください" $name $t.namespace) }}
+{{- end }}
+{{- if has $t.namespace $.Values.enabledNamespaces }}
+{{- $targetName := default $name $t.targetName }}
+{{- $key := printf "%s/%s/%s" $t.namespace $t.kind $targetName }}
+{{- if hasKey $seen $key }}
+{{- fail (printf "VPA の対象が重複しています: %s（%s と %s）。1 つの Pod に VPA を 2 つ当てた挙動は未定義です" $key (get $seen $key) $name) }}
+{{- end }}
+{{- $_ := set $seen $key $name }}
+{{- $d := $.Values.defaults }}
+---
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  namespace: {{ $t.namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    example.io/vpa-class: {{ $t.class | quote }}
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: {{ $t.kind }}
+    name: {{ $targetName }}
+  updatePolicy:
+    updateMode: {{ default $d.updateMode $t.updateMode | quote }}
+    minReplicas: {{ $d.minReplicas }}
+  resourcePolicy:
+    containerPolicies:
+      - containerName: "*"
+        controlledResources:{{ toYaml (default $d.controlledResources $t.controlledResources) | nindent 10 }}
+        controlledValues: {{ default $d.controlledValues $t.controlledValues }}
+        minAllowed:{{ toYaml (merge (default dict $t.minAllowed) $d.minAllowed) | nindent 10 }}
+        maxAllowed:{{ toYaml (merge (default dict $t.maxAllowed) $d.maxAllowed) | nindent 10 }}
+      {{- range $t.extraContainerPolicies }}
+      - {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

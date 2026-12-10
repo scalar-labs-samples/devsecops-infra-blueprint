@@ -1,0 +1,10 @@
+# components/plugins-enterprise の openid-connect の issuer にレルム名を入れる（仮の値 __KEYCLOAK_REALM__ の置き換え）。
+# 値は terraform/environments/<cloud>/test/kubernetes/main.tf の local.keycloak_realm と一致させること。
+# target: を書かず apiVersion/kind/name で対象を決める（未マッチは kustomize が exit 1 で落ちる）。
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: openid-connect
+  namespace: kong
+config:
+  issuer: http://keycloak-keycloakx-http.auth.svc.cluster.local:80/realms/infra-test

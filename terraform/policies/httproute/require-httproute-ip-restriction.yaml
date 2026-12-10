@@ -1,0 +1,33 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-httproute-ip-restriction
+  annotations:
+    policies.kyverno.io/title: IP 制限必須 HTTPRoute の ip-restriction プラグイン維持
+    policies.kyverno.io/category: Kong Gateway
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      example.io/require-ip-restriction=true の namespace の全 HTTPRoute は konghq.com/plugins 注釈に ip-restriction を含める必要がある。
+      認証を持たない公開ルートで、唯一のアクセス制御が注釈の消し忘れ・並行ルート追加で外れるのを防ぐ。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    # require-httproute-auth-plugin と同じ理由で namespace ラベルで当てる。
+    namespaceSelector:
+      matchLabels:
+        example.io/require-ip-restriction: "true"
+    resourceRules:
+    - apiGroups: ["gateway.networking.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["httproutes"]
+  # 部分一致やワイルドカードにすると my-ip-restriction-disabled や ip-* で抜けられる。要素の完全一致で見る。
+  # プラグイン名を変えるときは terraform/charts/argocd/values-staging.yaml の HTTPRoute Health 例外も直す。
+  validations:
+  - expression: >-
+      'ip-restriction' in object.metadata.?annotations[?'konghq.com/plugins'].orValue('').replace(' ', '').split(',')
+    message: example.io/require-ip-restriction=true の namespace の HTTPRoute は konghq.com/plugins 注釈に ip-restriction を含める必要があります（カンマ区切りの要素として完全一致。ワイルドカードは不可）。

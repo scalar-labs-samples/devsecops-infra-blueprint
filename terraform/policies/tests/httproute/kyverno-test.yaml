@@ -1,0 +1,117 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: httproute
+policies:
+- ../../httproute/require-httproute-auth-plugin.yaml
+- ../../httproute/require-httproute-ip-restriction.yaml
+- ../../httproute/restrict-httproute-hostname.yaml
+resources:
+- resources.yaml
+variables: values.yaml
+results:
+- policy: restrict-httproute-hostname
+  resources:
+  - app/compliant
+  kind: HTTPRoute
+  result: pass
+- policy: restrict-httproute-hostname
+  resources:
+  - app/compliant-spaces
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/compliant
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/compliant-spaces
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/compliant
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/compliant-spaces
+  kind: HTTPRoute
+  result: pass
+- policy: restrict-httproute-hostname
+  resources:
+  - app/violate-restrict-httproute-hostname
+  kind: HTTPRoute
+  result: fail
+- policy: restrict-httproute-hostname
+  resources:
+  - app/violate-restrict-httproute-hostname-empty
+  kind: HTTPRoute
+  result: fail
+- policy: restrict-httproute-hostname
+  resources:
+  - nosub/violate-restrict-httproute-hostname-nosub
+  kind: HTTPRoute
+  result: fail
+- policy: restrict-httproute-hostname
+  resources:
+  - app/violate-require-httproute-auth-plugin
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/violate-require-httproute-auth-plugin
+  kind: HTTPRoute
+  result: fail
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/violate-require-httproute-auth-plugin
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/violate-require-httproute-ip-restriction
+  kind: HTTPRoute
+  result: fail
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/violate-require-httproute-ip-restriction-wildcard
+  kind: HTTPRoute
+  result: fail
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/violate-require-httproute-ip-restriction
+  kind: HTTPRoute
+  result: pass
+- policy: restrict-httproute-hostname
+  resources:
+  - app/violate-no-plugins-annotation
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/violate-no-plugins-annotation
+  kind: HTTPRoute
+  result: fail
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/violate-no-plugins-annotation
+  kind: HTTPRoute
+  result: fail
+- policy: restrict-httproute-hostname
+  resources:
+  - app/violate-restrict-httproute-hostname-partial
+  kind: HTTPRoute
+  result: fail
+- policy: require-httproute-auth-plugin
+  resources:
+  - app/violate-restrict-httproute-hostname-partial
+  kind: HTTPRoute
+  result: pass
+- policy: require-httproute-ip-restriction
+  resources:
+  - app/violate-restrict-httproute-hostname-partial
+  kind: HTTPRoute
+  result: pass

@@ -1,0 +1,23 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: scalardb-analytics-internal-lb
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/description: >-
+      GCP の scalardb-analytics は、クラスタの外の Dataproc が内部 LoadBalancer で gRPC を繋ぐ
+      （environments/gcp/test/kubernetes/main.tf の external_service）。
+      内部 LB であることを annotation で確かめる。annotation を落とすと外部 LB になるので、そのときは外さない。
+      AWS ではこの annotation が効かない（外部 LB になる）ので選ばない。
+    example.io/issue: "docs/gcp/design/policy-and-scaling.md"
+spec:
+  policyRefs:
+  - name: restrict-service-type
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: scalardb-analytics-internal-lb
+    expression: >-
+      object.metadata.namespace == 'scalardb-analytics' &&
+      object.metadata.name == 'scalardb-analytics-server-external' &&
+      object.spec.?type.orValue('') == 'LoadBalancer' &&
+      object.metadata.?annotations['networking.gke.io/load-balancer-type'].orValue('') == 'Internal'

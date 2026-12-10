@@ -1,0 +1,24 @@
+# gcp/test/infra — trivy 受容済みリスク一覧
+# 受容判断は tflint / trivy に GCP root を追加した時点のもの。
+#
+# paths はスキャン対象ルートからの相対パスで、trivy が報告する Target と同じ文字列を書く。
+# ID だけを並べる旧 .trivyignore 形式はルート全体でその ID を無効化してしまい、
+# 後から同じ ID に当たるリソースが増えても黙って受容されるため使わない。
+# 追加・変更したら paths を存在しないファイル名に変えて、指摘が戻ることまで確認すること。
+# paths キー自体を消して確かめてはいけない。trivy の paths は省略可で、省略するとその ID を
+# ルート全体で受容するため、消すと指摘は戻らない（v0.63.0 実測: rc=0 のまま）。
+# trivy ジョブは paths の無いエントリを ERROR で落とす。
+#
+# expired_at は「期限を切って再評価する」と決めた受容にだけ付ける。期限を過ぎると
+# 指摘が戻ってジョブが赤くなる（意図した再評価の強制）。解消の条件が時間ではなく
+# 別の移行に紐づくものには付けず、statement に条件を書く。
+misconfigurations:
+  - id: AVD-GCP-0035
+    paths:
+      - "../../../../modules/gcp/gitlab-runner/main.tf"
+    statement: >-
+      gitlab-runner の egress firewall が destination_ranges = "0.0.0.0/0" を使用
+      （runner_egress_https / runner_egress_http）。GCP は egress が既定で全許可のため、
+      443/80 のポート制限を掛けて最小権限化している。Runner の送信先（GitLab.com・
+      Docker Hub・パッケージリポジトリ）は IP を固定できず送信先 CIDR を絞れないため、
+      ポート制限で受容する。解消の見込みが無いので期限は切らない。

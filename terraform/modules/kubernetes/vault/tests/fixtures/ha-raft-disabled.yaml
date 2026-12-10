@@ -1,0 +1,12 @@
+# HA を有効にしたまま raft を無効にした（chart は seal を持たない server.ha.config を使う）。
+server:
+  ha:
+    enabled: true
+    raft:
+      enabled: false
+      config: |
+        storage "raft" {
+          path = "/vault/data"
+        }
+
+        ${indent(8, seal_stanza)}

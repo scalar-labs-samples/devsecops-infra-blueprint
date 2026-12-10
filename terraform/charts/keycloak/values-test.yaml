@@ -1,0 +1,52 @@
+# Test環境固有設定
+# APP_DB_ENDPOINT / APP_DB_PORT は Terraform の templatefile() で注入される
+# 手動 helm install する場合は APP_DB_ENDPOINT / APP_DB_PORT を環境変数にセットしてから以下で実行する:
+#   バージョン確認: helm search repo codecentric/keycloakx --versions | head -5
+#   helm install keycloak codecentric/keycloakx \
+#     -f charts/keycloak/values.yaml \
+#     -f <(envsubst < charts/keycloak/values-test.yaml) \
+#     -n auth \
+#     --version 7.1.9
+
+replicas: 1
+
+extraEnv: |
+  - name: KC_DB
+    value: postgres
+  - name: KC_DB_URL
+    value: "jdbc:postgresql://${APP_DB_ENDPOINT}:${APP_DB_PORT}/keycloak?sslmode=require"
+  - name: KC_DB_USERNAME
+    value: keycloak
+  - name: KC_DB_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: keycloak-secret
+        key: db-password
+  # KC_BOOTSTRAP_ADMIN_* は Keycloak 26 の初回起動時のみ参照される
+  # 以降は PostgreSQL 内部に保存されたパスワードが使われるため
+  # Vault の admin_password を更新しても Keycloak のログインパスワードは変わらない
+  # パスワードを変更する場合は Admin Console から手動で行うこと
+  - name: KC_BOOTSTRAP_ADMIN_USERNAME
+    value: admin
+  - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: keycloak-secret
+        key: admin-password
+  - name: KC_HEALTH_ENABLED
+    value: "true"
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+nodeSelector:
+  node-role: system
+
+# codecentric/keycloakx chart の schema が affinity を string として定義しているため object では設定不可
+# PodAntiAffinity は values-staging.yaml も同様に未設定。chart アップグレード時に schema 変更を確認すること
+affinity: ""

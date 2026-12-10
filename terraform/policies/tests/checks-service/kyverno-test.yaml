@@ -1,0 +1,34 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: checks-service
+policies:
+- ../../checks/restrict-service-type.yaml
+resources:
+- resources.yaml
+results:
+- policy: restrict-service-type
+  resources:
+  - app/compliant
+  kind: Service
+  result: pass
+- policy: restrict-service-type
+  resources:
+  - app/compliant-default
+  kind: Service
+  result: pass
+- policy: restrict-service-type
+  resources:
+  - app/violate-loadbalancer
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - app/violate-nodeport
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - app/violate-externalname
+  kind: Service
+  result: fail

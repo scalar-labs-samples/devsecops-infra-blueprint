@@ -1,0 +1,18 @@
+# KONG_TRUSTED_IPS: 入口の L7 LB が Kong に接続する元の範囲。
+# Kong はこの範囲からの接続のときだけ X-Forwarded-For を読み、末尾から信用する IP を飛ばして
+# 最初の信用しない IP を送信元にする。広すぎる（VPC 全体・0.0.0.0/0）と、クライアントが付けた
+# 左端の嘘が送信元になり、ip-restriction・レート制限・アクセスログが黙って誤る。
+# GCP test: Google のプロキシの範囲。LB の静的 IP（/32）は LB ができる段 2 で、
+# apply-kong.sh が kubernetes 層の output から足す（グローバル外部 Application LB は X-Forwarded-For の
+# 末尾に接続元に続けて自分の転送ルールの IP も足すため、それも信用しないと全員が LB の IP に見える）。
+#
+# 値だけがクラウド・環境で違うので overlay に置く。GatewayConfiguration の env は CRD のリストで、
+# strategic merge ができず（リストごと置き換わる）、base の env を丸写しすることになるため、
+# JSON6902 で 1 要素だけ足す。containers[0] は proxy（base の唯一のコンテナ）。
+# 足し損ねても apply は通り、効かなくなるだけなので、scripts/check-kong-kustomize.sh が描画結果で
+# 値を見る。
+- op: add
+  path: /spec/dataPlaneOptions/deployment/podTemplateSpec/spec/containers/0/env/-
+  value:
+    name: KONG_TRUSTED_IPS
+    value: "35.191.0.0/16,130.211.0.0/22"

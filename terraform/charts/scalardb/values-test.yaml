@@ -1,0 +1,57 @@
+# ScalarDB Cluster Helm Chart version: 1.10.4
+# Test 環境固有設定
+# APP_DB_ENDPOINT は Terraform templatefile() で展開する
+# ScalarDB の Java プロパティ構文 (env:VAR_NAME) は Terraform templatefile() がコロンでエラーにするため $${env:...} とエスケープしている
+
+scalardbCluster:
+  # nodeSelector はクラウドごとにノードラベルが異なるため values-{aws,gcp,azure}.yaml に置く。
+  # このファイルは 3 クラウドの test 環境が共有するのでクラウド固有の値を持たせない。
+
+  # test は kube-prometheus-stack を持たず prometheus-operator の CRD が無いため無効化する。
+  # メトリクスは Alloy が :9080 を直接スクレイプして GitLab Observability に送る。
+  prometheusRule:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+
+  # Alloy の annotated_pods ジョブがこの注釈を見てスクレイプ対象に入れる。
+  # 注釈が無いと誰も取りに行かず、GitLab Observability に scalardb のメトリクスが
+  # 1 つも出ない（実際にそうなっていた）。
+  # ServiceMonitor を無効化した環境で ScalarDB のメトリクスを拾う唯一の経路。
+  # パスは scalar.db.cluster.node.prometheus_exporter.port と揃える。
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9080"
+    prometheus.io/path: "/stats/prometheus"
+
+  scalardbClusterNodeProperties: |
+    ### Membership configurations
+    ### ※ 以下の SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_* は、
+    ### ScalarDB ClusterのHelmチャート側で自動注入される環境変数（固定値）です。
+    ### 参照: https://scalardb.scalar-labs.com/ja-jp/docs/latest/helm-charts/configure-custom-values-scalardb-cluster
+    scalar.db.cluster.membership.type=KUBERNETES
+    scalar.db.cluster.membership.kubernetes.endpoint.namespace_name=$${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAMESPACE_NAME}
+    scalar.db.cluster.membership.kubernetes.endpoint.name=$${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAME}
+
+    ### Storage configurations (Test 環境)
+    scalar.db.storage=jdbc
+    # SSL パラメータはモジュールが注入する（local.db_ssl_params。CA をマウントする rds のみ
+    # verify-full、他は require）。
+    scalar.db.contact_points=jdbc:postgresql://${APP_DB_ENDPOINT}:${APP_DB_PORT}/scalardb?${APP_DB_SSL_PARAMS}
+    scalar.db.username=$${env:SCALAR_DB_USERNAME}
+    scalar.db.password=$${env:SCALAR_DB_PASSWORD}
+    scalar.db.consensus_commit.isolation_level=SERIALIZABLE
+
+    ### SQL configurations
+    scalar.db.sql.enabled=true
+
+    ### Auth configurations
+    scalar.db.cluster.auth.enabled=true
+
+    ### Prometheus metrics
+    scalar.db.cluster.node.prometheus_exporter.port=9080
+    # メトリクスエンドポイント: http://localhost:9080/stats/prometheus
+
+    ### License configurations
+    scalar.db.cluster.node.licensing.license_key=$${env:SCALAR_DB_CLUSTER_LICENSE_KEY}
+    scalar.db.cluster.node.licensing.license_check_cert_pem=$${env:SCALAR_DB_CLUSTER_LICENSE_CHECK_CERT_PEM}

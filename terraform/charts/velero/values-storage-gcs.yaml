@@ -1,0 +1,40 @@
+# ============================================================
+# Velero - ストレージバックエンド: Google Cloud Storage + PD CSI
+# ============================================================
+# テンプレート変数:
+#   BUCKET_NAME     - GCS バケット名（環境ごとに異なる）
+#   PLUGIN_VERSION  - velero-plugin-for-gcp バージョン（Velero 本体と互換性のあるバージョン）
+#   SERVICE_ACCOUNT - Velero GSA のメールアドレス（object_storage.config.service_account の素通し）
+#
+# object_storage.config は gcs では project と service_account を持つ（region 相当のキーは無い）。
+#
+# velero-plugin-for-gcp は Object Store（backupStorageLocation 用の GCS アクセス）機能を提供する。
+# Volume Snapshotter 機能は使わない ― AWS 版と同じく CSI スナップショットを使うため
+# volumeSnapshotLocation は設定しない。GKE の PD CSI ドライバが対象になる。
+#
+# 認証は GKE Workload Identity（実装計画 G-5）。静的なサービスアカウントキーは使わない。
+
+initContainers:
+  - name: velero-plugin-for-gcp
+    image: velero/velero-plugin-for-gcp:${PLUGIN_VERSION}
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+configuration:
+  backupStorageLocation:
+    - name: default
+      provider: gcp
+      bucket: ${BUCKET_NAME}
+      # GCS はバケット側にロケーションが属するため config での region 指定は不要
+      config:
+        # Workload Identity 構成では必須。無いと ObjectStore の初期化が
+        # "serviceAccount is expected to be provided as an item in BackupStorageLocation's config"
+        # で失敗する（velero-plugin-for-gcp の object_store.go / initFromComputeEngine）。
+        # apply は通り Pod も起動するため、欠けても BSL が Unavailable になるまで表に出ない。
+        serviceAccount: ${SERVICE_ACCOUNT}
+
+# Workload Identity を使用するため静的クレデンシャルファイルは不要
+# useSecret: false にしないと GOOGLE_APPLICATION_CREDENTIALS が設定され WI より先に評価される
+credentials:
+  useSecret: false

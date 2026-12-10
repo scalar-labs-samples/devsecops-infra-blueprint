@@ -1,0 +1,51 @@
+# Test環境固有設定
+# ANALYTICS_DB_ENDPOINT / ANALYTICS_DB_PORT は Terraform templatefile() で展開する
+# （test は ArgoCD 未導入で Terraform だけがこのファイルを読むため）
+# 機密値は ESO が K8s Secret に同期し env:VAR_NAME 構文で properties に注入する
+# （DB パスワード・ライセンスキーは Vault、metering Access Key は Secrets Manager）
+# （templatefile() がコロンでエラーにするため $${env:...} とエスケープしている）
+
+scalarDbAnalyticsServer:
+  nodeSelector:
+    node-role: app
+
+  secretName: "scalardb-analytics-server-secret"
+
+  serviceAccount:
+    # SA は terraform/modules/kubernetes/scalardb-analytics/main.tf で作成
+    # このチャートは既存 SA の名前を指定するだけで自分では作らない
+    serviceAccountName: "scalardb-analytics-server"
+    automountServiceAccountToken: true
+
+  properties: |
+    # Catalog DB (Analytics メタデータ用 PostgreSQL)
+    scalar.db.analytics.server.db.contact_points=jdbc:postgresql://${ANALYTICS_DB_ENDPOINT}:${ANALYTICS_DB_PORT}/analytics?ssl=true&sslmode=require&sslfactory=org.postgresql.ssl.NonValidatingFactory
+    scalar.db.analytics.server.db.username=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_USERNAME}
+    scalar.db.analytics.server.db.password=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_PASSWORD}
+
+    # Metering (S3)
+    # jclouds が IRSA 非対応のため metering 専用 IAM ユーザーの Access Key を使用する。
+    # 認証情報は ESO が ClusterSecretStore cloud-secrets（Secrets Manager）から環境変数に配る。
+    scalar.db.analytics.server.metering.storage.provider=aws-s3
+    scalar.db.analytics.server.metering.storage.containerName=my-infra-test-analytics-metering
+    scalar.db.analytics.server.metering.storage.accessKeyId=$${env:SCALAR_DB_ANALYTICS_SERVER_METERING_STORAGE_ACCESS_KEY_ID}
+    scalar.db.analytics.server.metering.storage.secretAccessKey=$${env:SCALAR_DB_ANALYTICS_SERVER_METERING_STORAGE_SECRET_ACCESS_KEY}
+
+    # License
+    scalar.db.analytics.server.licensing.license_key=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_KEY}
+    scalar.db.analytics.server.licensing.license_check_cert_pem=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_CHECK_CERT_PEM}
+
+  # RDS CA 証明書マウント
+  # Catalog DB は sslfactory=NonValidatingFactory を指定しており root.crt を参照しない。
+  # App DB は sslmode=require のみのため、JDBC ドライバが起動時に root.crt の存在チェックを行う。
+  # ファイルが存在しないと接続エラーになるため、ダミーとしてマウントする。
+  # どちらも通信は SSL 暗号化されるが、CA 証明書による検証は行わない設計。
+  # ConfigMap は kubectl create configmap rds-ca-cert で作成する
+  extraVolumes:
+    - name: rds-ca
+      configMap:
+        name: rds-ca-cert
+
+  extraVolumeMounts:
+    - name: rds-ca
+      mountPath: /home/scalardb/.postgresql

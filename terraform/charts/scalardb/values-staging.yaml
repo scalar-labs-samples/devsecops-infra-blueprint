@@ -1,0 +1,34 @@
+# ScalarDB Cluster Helm Chart - Staging 固有設定
+# DB 種類・接続先（extraVolumes / extraVolumeMounts / scalardbClusterNodeProperties）は
+# 全て values-db-xxx.yaml 側で完結している（Kustomize overlay 方式、GitOps 連携済み）。
+# ⚠️ DB を切り替える場合は kubernetes/staging/overlays/aws/kustomization.yaml の参照先（scalardb/<db>/）を変更すること
+# Pod数（small/large）は kubernetes/staging/overlays/aws/kustomization.yaml の components で
+# values-scale-small.yaml / values-scale-large.yaml を切り替える
+
+scalardbCluster:
+  # Kyverno require-labels。staging は Argo CD が入れるので Terraform の pod_labels では付かない。
+  podLabels:
+    app: scalardb-cluster
+    team: infra
+    env: staging
+
+  # PrometheusRule と ServiceMonitor は values.yaml・chart 既定だと monitoring に出る。staging の Argo CD
+  # project scalardb は destinations が scalardb だけ（monitoring に Pod を持つ kind を置かせないため）
+  # なので、scalardb に寄せる。Prometheus は ruleNamespaceSelector・serviceMonitorNamespaceSelector が {} で
+  # 全 namespace から拾う（前者は charts/kube-prometheus-stack/values.yaml、後者は chart 既定）。
+  prometheusRule:
+    namespace: scalardb
+  serviceMonitor:
+    namespace: scalardb
+
+  strategy:
+    rollingUpdate:
+      maxUnavailable: "0%"
+
+  nodeSelector:
+    workload-type: scalar
+
+  tolerations:
+    - key: workload-type
+      value: scalar
+      effect: NoSchedule

@@ -1,0 +1,6 @@
+# ScalarDB 接続先カスタマイズ - PostgreSQL（GCP Cloud SQL）
+#
+# このファイルは意図的に空（実キーなし）。
+# AWS 版（values-db-postgresql-aws.yaml）は CA 証明書マウントのため extraVolumes / extraVolumeMounts を設定するが、
+# Cloud SQL は PSC 経由の直接接続で CA バンドルが不要のため上書き不要。
+# 接続文字列（contact_points）は values-test.yaml で templatefile 展開される。

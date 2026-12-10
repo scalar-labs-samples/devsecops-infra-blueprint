@@ -1,0 +1,18 @@
+# DataPlane を KonnectExtension に紐付ける。base ではなく component に置くのは、
+# これがクラウドの差ではなく Konnect に繋いでいるかどうかの差だから。
+#
+# overlays/<cloud>/gateway-configuration-ingress-patch.yaml と同じ GatewayConfiguration
+# （name: kong-configuration）に当たる。当たる順は component → overlay。触るフィールドは
+# 分かれている（ここは spec.extensions、overlay は ingress Service の annotation）ので、
+# ファイル名でどちらの話かが分かるようにしてある。同じフィールドを両方で触ると
+# 描画結果には残るため check-kong-kustomize.sh では気づけない（後勝ちになる）。
+apiVersion: gateway-operator.konghq.com/v2beta1
+kind: GatewayConfiguration
+metadata:
+  name: kong-configuration
+  namespace: kong
+spec:
+  extensions:
+    - kind: KonnectExtension
+      name: konnect-config
+      group: konnect.konghq.com

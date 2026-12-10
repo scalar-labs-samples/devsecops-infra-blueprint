@@ -1,0 +1,68 @@
+# Test環境固有設定（awskms seal）
+# REGION / KMS_KEY_ID は unseal.config から Terraform の templatefile() で注入される
+# （terraform/modules/kubernetes/vault/main.tf 参照）。
+# serviceAccount.annotations / dataStorage.storageClass はここに書かず、モジュールの
+# service_account_annotations / storage_class 変数（helm set）で注入する。
+
+server:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  ha:
+    # Test環境はSPOF許容でstandalone構成（HA不要）
+    # Vault Podが落ちるとシークレット取得は止まるが、既存K8s Secretのキャッシュで既存サービスは継続動作する
+    #
+    # 【PVC方針】
+    # Vault PVC（EBSボリューム）は日次削除対象外・永続化する
+    # → vault operator init は初回1回のみでよい（KMS auto-unsealのため再起動後も自動unseal）
+    # → PVCを誤って手動削除した場合はEBSも消えるため（reclaimPolicy: Delete）、initからやり直しになる
+    enabled: false
+  dataStorage:
+    # EBS CSI Driver導入済み（feat/ebs-csi-driver マージ・apply完了）
+    enabled: true
+    size: 10Gi
+  standalone:
+    config: |
+      ui = true  # ui.enabled: true（下部）と合わせてON。port-forwardでアクセス可能
+
+      listener "tcp" {
+        tls_disable = 1
+        address = "[::]:8200"
+        cluster_address = "[::]:8201"
+      }
+
+      storage "file" {
+        path = "/vault/data"
+      }
+
+      seal "awskms" {
+        region     = "${region}"
+        kms_key_id = "${kms_key_id}"
+      }
+
+      # 【Audit Log方針】
+      # Phase 1a: vault audit enable file（file_path=/vault/data/audit.log）で有効化すること
+      #   → /vault/data/はPVC内のため永続化される
+      #   → ログは蓄積し続けるが、Test環境のアクセス量では10Giで数ヶ月は持つ想定
+      # TODO(Phase 3): fluentbit導入時にログ転送・ローテーションを設定する
+      #   → 転送済みログのローカル削除もfluentbitで管理予定
+  service:
+    # self-hosted Runner（VPC 内 EC2）から terraform apply できるよう NodePort で公開
+    # Runner SG → ノード SG の 31820 ingress は gitlab-runner モジュールが管理
+    type: NodePort
+    nodePort: 31820
+  nodeSelector:
+    node-role: system
+
+injector:
+  nodeSelector:
+    node-role: system
+  # Test環境はsystemノードが1台のためaffinity無効化（vault-0とinjectorを同居させる）
+  affinity: {}
+
+ui:
+  enabled: true

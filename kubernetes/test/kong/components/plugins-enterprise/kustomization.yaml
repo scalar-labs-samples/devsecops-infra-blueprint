@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Enterprise プラグイン。DataPlane が Konnect からライセンスを受け取っていること
+# （components/konnect を読み込んでいること）が前提。
+# openid-connect の issuer はレルム名が仮の値（__KEYCLOAK_REALM__）のまま。これを読み込む overlay は
+# openid-connect-issuer-patch.yaml で必ず実際の値に置き換えること。
+# （rate-limiting-advanced は削除した。どの環境にも適用されていなかった。必要になったら
+# staging の plugins/enterprise/rate-limiting-advanced.yaml を元に足す）
+
+# 適用の段階ラベル example.io/apply-stage: plugins を各マニフェストに付ける（理由と 2 段の適用は components/plugins/kustomization.yaml）。
+
+resources:
+  - openid-connect.yaml

@@ -1,0 +1,16 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Values
+metadata:
+  name: values
+namespaceSelector:
+- name: app
+  labels:
+    kubernetes.io/metadata.name: app
+    example.io/kong-gateway: 'true'
+    example.io/subdomain: app
+    example.io/require-auth: 'true'
+    example.io/require-ip-restriction: 'true'
+- name: nosub
+  labels:
+    kubernetes.io/metadata.name: nosub
+    example.io/kong-gateway: 'true'

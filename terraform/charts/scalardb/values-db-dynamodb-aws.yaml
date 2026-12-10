@@ -1,0 +1,50 @@
+# ScalarDB 接続先カスタマイズ - DynamoDB
+# このファイルを app-scalardb.yaml の valueFiles に追加して使います。
+#
+# ⚠️ ScalarDB（3.17系）の DynamoDB アダプタは IRSA（デフォルトクレデンシャル
+#    プロバイダチェーン）に対応しておらず、常に scalar.db.username /
+#    scalar.db.password から静的な Access Key を組み立てる実装のため、
+#    IAM ユーザー + Access Key が必須（scalardb-dynamo-iam Terraform モジュールで作成済みであること）。
+#
+# Schema Loader 実行: kubernetes/staging/overlays/aws/scalardb/schema-loader/schema-loader-job-dynamodb.yaml を使うこと。
+#
+# 使い方:
+#   kubernetes/staging/overlays/aws/scalardb/dynamodb/kustomization.yaml を
+#   ArgoCD Application に適用することで自動的にこのファイルが読み込まれます。
+
+scalardbCluster:
+  serviceAccount:
+    serviceAccountName: scalardb-cluster
+  # DynamoDB は RDS 用のマウントを必要としない（chart のデフォルトも [] だが意図を明示するため記載）。
+  extraVolumes: []
+  extraVolumeMounts: []
+  scalardbClusterNodeProperties: |
+    ### Membership configurations
+    scalar.db.cluster.membership.type=KUBERNETES
+    scalar.db.cluster.membership.kubernetes.endpoint.namespace_name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAMESPACE_NAME}
+    scalar.db.cluster.membership.kubernetes.endpoint.name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAME}
+
+    ### Storage configurations - DynamoDB
+    scalar.db.storage=dynamo
+    # NOTE: この値は現在 staging 固有。test 環境で dynamo を使う場合は環境別ファイルに分離すること。
+    # 実際には values-{environment}.yaml が scalardbClusterNodeProperties を後勝ちで丸ごと
+    # 上書きするため（values.yaml のコメント参照）実効値としては問題にならないが、
+    # このファイル単体で読むと環境依存に見えるため注記している。
+    scalar.db.contact_points=ap-northeast-1
+    scalar.db.dynamo.namespace.prefix=staging_
+    scalar.db.username=${env:SCALAR_DB_USERNAME}
+    scalar.db.password=${env:SCALAR_DB_PASSWORD}
+    scalar.db.consensus_commit.isolation_level=SERIALIZABLE
+
+    ### SQL configurations
+    scalar.db.sql.enabled=true
+
+    ### Auth configurations
+    scalar.db.cluster.auth.enabled=true
+
+    ### Prometheus metrics
+    scalar.db.cluster.node.prometheus_exporter.port=9080
+
+    ### License configurations
+    scalar.db.cluster.node.licensing.license_key=${env:SCALAR_DB_CLUSTER_LICENSE_KEY}
+    scalar.db.cluster.node.licensing.license_check_cert_pem=${env:SCALAR_DB_CLUSTER_LICENSE_CHECK_CERT_PEM}

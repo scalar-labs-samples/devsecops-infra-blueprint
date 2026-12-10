@@ -1,0 +1,2096 @@
+workflow:
+  rules:
+    # MR・main への push・定期実行は ENVIRONMENT の既定を staging にする。
+    # 定期実行はスケジュール側の変数が優先されるので、AWS test のスケジュールは test のまま走る。
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        ENVIRONMENT: "staging"
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      variables:
+        ENVIRONMENT: "staging"
+    # 手動起動（Run pipeline）は既定を持たない。ENVIRONMENT が test / staging のときだけ作る。
+    # 空や打ち間違いのときはどの rule にも当たらず、パイプラインが作られない
+    # （フォームで渡した値は workflow:rules:variables より優先されるので、YAML 側で補えない）。
+    # CLOUD=gcp は ENVIRONMENT を使わない（GCP のジョブは GCP_ENVIRONMENT / GCP_RUNNER_TAG を使う）ので、
+    # 空でも作る。AWS と、ENVIRONMENT のタグに載る Azure のジョブが出るときは上の rule が要る。
+    - if: '$CI_PIPELINE_SOURCE == "web" && $ENVIRONMENT =~ /^(test|staging)$/'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CLOUD == "gcp"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      variables:
+        ENVIRONMENT: "staging"
+    # non-main ブランチへの push ではパイプラインを作成しない。
+    # 各ジョブに残っている *rule_push_non_main / "push && != main" 系ルールは
+    # この workflow 制御により到達しないデッドルールになっている。
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+
+stages:
+  - test    # SAST・Secret Detection（MR時に自動実行）
+  - plan
+  - apply
+  - schema  # ScalarDB スキーマローダ（terraform_aws_k8s_apply 後に実行）
+  - analytics
+  - ops     # 環境の起動・停止（Scheduled Pipeline でトリガー）
+
+variables:
+  # 値を持たせない（持たせるとフォームに最初から入り、指定し忘れを防げない）。
+  # MR・main への push・定期実行の既定（staging）は上の workflow:rules:variables が入れる。
+  # ※ terraform/environments/aws/${ENVIRONMENT}/infra/ ディレクトリが存在する必要あり
+  ENVIRONMENT:
+    description: "AWS のジョブを動かすときは test か staging を選ぶ。空だとパイプラインを作らない（CLOUD=gcp は空でよい）"
+  TF_ROOT: "terraform/environments/aws/${ENVIRONMENT}/infra"
+  TF_STATE_NAME: "aws-${ENVIRONMENT}-infra"
+  TF_ROOT_K8S: "terraform/environments/aws/${ENVIRONMENT}/kubernetes"
+  TF_STATE_NAME_K8S: "aws-${ENVIRONMENT}-k8s"
+  # IAM ロール ARN は GitLab CI/CD Variables に設定済み
+  # Settings > CI/CD > Variables に以下を登録すること:
+  #   PLAN_ROLE_ARN         ... MR の terraform plan（-refresh=false）専用（read-only、全ブランチ）
+  #   PLAN_REFRESH_ROLE_ARN ... main の refresh あり terraform plan 専用（read-only、main のみ）
+  #   APPLY_ROLE_ARN        ... terraform apply 専用（write、main のみ）
+  # Web Identity Token は .aws_base / .terraform_base の before_script で設定
+  KUBECTL_VERSION: "v1.35.0"  # Terraform ジョブ用。EKS クラスタ・AKS・GKE（azure/*, gcp/*/infra/terraform.tfvars の kubernetes_version）のバージョンに合わせて更新すること
+  # ジョブ種別（plan / plan_refresh / apply）。.terraform_base がこの値で assume する IAM role と
+  # login する Vault role を決める。既定の plan は最も弱い（MR の plan。Vault に触らない）。
+  # plan_refresh・apply は各ジョブで上書きする。外から渡さないこと（Settings > CI/CD の変数も
+  # Run pipeline の変数も、ジョブの variables: より優先される）。
+  ROLE_TYPE: "plan"
+  # SAST / Secret Detection を MR パイプラインで実行する。
+  # 未設定だとテンプレート側は $CI_COMMIT_BRANCH（ブランチ push パイプライン）でしか起動しないため、
+  # workflow ルールで push パイプラインを止めるとマージ前検査が消える。
+  AST_ENABLE_MR_PIPELINES: "true"
+  # Azure 環境設定
+  # Settings > CI/CD > Variables に以下を登録すること:
+  #   AZURE_CLIENT_ID       ... Service Principal の Client ID（Protected・Masked）
+  #   AZURE_TENANT_ID       ... Azure AD テナント ID（Protected・Masked）
+  #   AZURE_SUBSCRIPTION_ID ... サブスクリプション ID（Protected・Masked）
+  AZURE_ENVIRONMENT: "test"
+  AZURE_TF_ROOT: "terraform/environments/azure/${AZURE_ENVIRONMENT}/infra"
+  AZURE_TF_STATE_NAME: "azure-${AZURE_ENVIRONMENT}-infra"
+  AZURE_TF_ROOT_K8S: "terraform/environments/azure/${AZURE_ENVIRONMENT}/kubernetes"
+  AZURE_TF_STATE_NAME_K8S: "azure-${AZURE_ENVIRONMENT}-k8s"
+  # GCP 環境設定
+  # Settings > CI/CD > Variables に以下を登録すること（すべて Masked。Protected は付けない。
+  # apply の main 限定は変数の Protected ではなく GCP 側 WIF の attribute.sub が担保する。
+  # Protected を付けると MR ブランチで変数が渡らず plan だけが落ちる）:
+  #   GOOGLE_WORKLOAD_IDENTITY_PROVIDER ... WIF Provider のリソース名
+  #   GOOGLE_PLAN_SERVICE_ACCOUNT         ... MR の plan 用 read-only SA
+  #   GOOGLE_PLAN_REFRESH_SERVICE_ACCOUNT ... main の plan 用 read-only SA（WIF が main 限定。
+  #                                           Kubernetes RBAC を持つのはこの SA だけ。infra の main の plan も
+  #                                           この SA で、Slack のトークンの Secret 1 本だけ読める）
+  #   GOOGLE_APPLY_SERVICE_ACCOUNT        ... apply 用 write SA
+  # Environment scope は環境ごとに gcp-<環境>-*（例: gcp-test-*）。* で登録しない。
+  # 4本を読むジョブは environment: を持つこと（無いと値が届かない。検査は scripts/check-ci-plan-needs.sh）。
+  GCP_ENVIRONMENT: "test"
+  GCP_TF_ROOT: "terraform/environments/gcp/${GCP_ENVIRONMENT}/infra"
+  GCP_TF_ROOT_K8S: "terraform/environments/gcp/${GCP_ENVIRONMENT}/kubernetes"
+  GCP_TF_STATE_NAME: "gcp-${GCP_ENVIRONMENT}-infra"
+  GCP_TF_STATE_NAME_K8S: "gcp-${GCP_ENVIRONMENT}-k8s"
+  # AWS/Azure Runner と衝突しない GCP 専用タグ（glrt- トークンでは後変更不可）。
+  # ここだけは GCP_ENVIRONMENT から組み立てず、展開後の値をリテラルで書く。
+  # GitLab は tags: の変数を 1 段しか展開せず、値が別の変数を参照していると
+  # 未展開のまま残る（実測。gcp/${GCP_ENVIRONMENT} を書くと tag_list が
+  # ["gcp/${GCP_ENVIRONMENT}","self-hosted"] になり GCP のジョブが全 stuck）。
+  # 公式ドキュメントに「tags: は入れ子を展開しない」という記述は無いため、これは仕様では
+  # なく観測。同じ事象が gitlab-org/gitlab#407129 に open で挙がっている（未修正）。
+  # これが閉じたら、同じ形を push して tag_list を読み直してから外すこと。
+  # GCP_ENVIRONMENT を変えるときはこの行も同じコミットで変えること。
+  # staging のパイプラインは GCP_ENVIRONMENT=staging と GCP_RUNNER_TAG=gcp/staging を同時に
+  # パイプライン変数で渡す。片方だけだと before_script の実行時ガードが落とす。
+  # setup-gcp-test.spec.sh が、この値と GCP_ENVIRONMENT の一致・config.sh の既定値との
+  # 一致・${} を書き戻していないこと、の 3 つを見る。
+  GCP_RUNNER_TAG: "gcp/test"
+  # .gcp_terraform_k8s_vault_base（plan_refresh・apply）の image を hashicorp/terraform から
+  # google/cloud-sdk に差し替えた（kubeconfig 取得に gcloud が要るため）ため、
+  # Terraform 本体は curl + checksum 検証で別途導入する。default.image のタグ（1.14.8）と
+  # 同じバージョンに揃えること。terraform_gcp_k8s_plan は .gcp_terraform_k8s_base（image 差し替え
+  # 無し）のままなので、default.image 同梱の Terraform をそのまま使う。
+  TERRAFORM_VERSION: "1.14.8"
+  # terraform_${TERRAFORM_VERSION}_linux_amd64.zip の SHA-256。配布元の SHA256SUMS は zip と同じサーバーから取るので、
+  # 配布元ごと差し替えられると照合にならない（HCSEC-2026-64）。値は CI 定義に直書きし、TERRAFORM_VERSION を
+  # 上げるときに一緒に更新する。更新時は配布元の値をそのまま写さず、公開済みの第三者の記録（Web Archive など）と照合すること。
+  TERRAFORM_LINUX_AMD64_SHA256: "56a5d12f47cbc1c6bedb8f5426ae7d5df984d1929572c24b56f4c82e9f9bf709"
+
+# 【重要】全ジョブが self-hosted Runner 専用のため、Runner EC2 障害時は CI 全体が停止します。
+# ⚠️ modules/aws/gitlab-runner/ を変更した場合、user_data_replace_on_change により
+#    Runner EC2 が置換されます。この apply ジョブは置換対象の上で動くため完走できません。
+#    その変更はマージ後にローカルから -target で適用してください。
+#    IAM ポリシー（iam.tf）も同時に変更した場合、-target=aws_instance だけでは
+#    IAM 側が更新されません（instance は iam_role_policy に依存しないため）。
+#    IAM を先に apply → 反映確認 → EC2 を置換の順にすること。
+# 復旧手順（ローカルで実行）:
+#   terraform -chdir=terraform/environments/aws/${ENVIRONMENT}/infra apply \
+#     -target=module.gitlab_runner.aws_instance.gitlab_runner
+#   # ロックが残っている場合（該当 apply ジョブが Failed/Canceled になっていることを
+#   # CI 側で確認してから解放する。稼働中のプロセスのロックを剥がすと state 破壊に直結する）:
+#   terraform -chdir=terraform/environments/aws/${ENVIRONMENT}/infra force-unlock <LOCK_ID>
+# 復旧確認: GitLab UI > Settings > CI/CD > Runners でオンライン状態を確認
+#
+# Runner タグ設計:
+#   各 Runner の環境固有タグは作成時に決まる（setup スクリプトは API で作成するのでスクリプトの設定から付く。
+#   UI で手作りするときは作成時に設定すること。glrt-xxx トークンでは後から --tag-list で変えられない）
+#     AWS test Runner    : self-hosted, test
+#     AWS staging Runner : self-hosted, staging
+#     GCP test Runner    : self-hosted, gcp/test   ← azure/test に倣った <cloud>/<env> 形式
+#   ENVIRONMENT 変数がそのままタグとして使われるため、
+#   Run pipeline で ENVIRONMENT=staging を指定すれば自動的に staging Runner が選ばれる。
+#   GCP の plan/apply ジョブは .gcp_terraform_infra_base / .gcp_terraform_k8s_base で GCP_RUNNER_TAG を明示指定する。
+#   GCP の validate ジョブは GCP ネットワーク到達性不要のため既定 Runner で実行する（.gcp_terraform_base）。
+default:
+  tags:
+    - self-hosted
+    - $ENVIRONMENT
+  image:
+    name: hashicorp/terraform:1.14.8@sha256:42ecfb253183ec823646dd7859c5652039669409b44daa72abf57112e622849a
+    entrypoint: [""]
+
+# 環境に依存しないジョブのタグ。環境タグを外して self-hosted だけにすると、その値を持つ
+# どの Runner でも拾えるため、既定タグのジョブが staging Runner の枠だけに並ぶのを避けられる
+#。付けられるのは「クラウドへの到達性が要らない」ジョブだけ。認証はジョブ側で
+# 完結するのでどの Runner に載っても身分は変わらない（AWS は OIDC で assume、GCP は WIF で
+# impersonate）。plan/apply は経路が要るので default（環境タグ付き）のまま。
+#
+# ただし上の「認証はジョブ側で完結する」は、MR ブランチのコードをそのまま実行するジョブ
+# （setup_test_spec / setup_test_mutation_aws / setup_test_mutation_gcp / shellcheck / terraform_module_test / k6_script_validate 等）が
+# Runner ホスト自身の ambient credential を奪えない、という前提があって初めて安全になる。
+# 現状 self-hosted タグを持つ AWS test/staging・GCP test の3台は、job container から
+# metadata endpoint（169.254.169.254）に届かないよう Runner 側で塞いである
+# （AWS: aws_instance の http_put_response_hop_limit = 1、GCP: docker.service の
+# DOCKER-USER チェインで REJECT する drop-in）。新しい Runner を self-hosted タグで
+# 登録する前に、同じ遮断があることを確認すること（無いと MR ブランチのコードから
+# Runner の身元を奪える）。Azure Runner は現時点でこの遮断が無く、保留中のため
+# self-hosted タグを付けていない。
+.tags_shared: &tags_shared
+  - self-hosted
+
+# GCP Terraform ジョブ用テンプレート（認証のみ）
+# google provider は静的な鍵を持たない。Workload Identity Federation（OIDC）で認証し、
+# 生成した external_account JSON を GOOGLE_APPLICATION_CREDENTIALS（ADC）で渡す。
+# 例外は .gcp_terraform_k8s_vault_base の2ジョブで、そこだけ同じファイルを
+# GOOGLE_CREDENTIALS で渡す（理由はそのテンプレートの variables: のコメント）。
+# id_token の aud は WIF Provider の allowed_audiences に登録した値と一致させること。
+# Settings > CI/CD > Variables に以下を登録すること（すべて Masked。Protected は付けない。
+# 理由は .gitlab-ci.yml 冒頭の variables: コメントを参照）:
+#   GOOGLE_WORKLOAD_IDENTITY_PROVIDER ... WIF Provider のリソース名
+#                                      例: projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER
+#   GOOGLE_PLAN_SERVICE_ACCOUNT         ... MR の plan 用 read-only SA
+#   GOOGLE_PLAN_REFRESH_SERVICE_ACCOUNT ... main の plan 用 read-only SA（WIF が main 限定。
+#                                           Kubernetes RBAC を持つのはこの SA だけ）
+#   GOOGLE_APPLY_SERVICE_ACCOUNT        ... apply 用 write SA
+# Environment scope は gcp-<環境>-*（理由は .gitlab-ci.yml 冒頭の variables: コメントを参照）。
+# validate はプロバイダー認証も GCP 疎通も不要なため既定 Runner・before_script: [] で実行する
+# （このテンプレートを extends した上で打ち消す。init を含まないため打ち消しても副作用がない）。
+# plan / apply など GCP ネットワーク到達性・state init が必要なジョブは
+# .gcp_terraform_infra_base / .gcp_terraform_k8s_base を使う。
+.gcp_terraform_base:
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: "https://gitlab.com"
+  variables:
+    # variables: で宣言することで before_script / script / after_script すべてに確実に引き継がれる。
+    # before_script 内の export では script フェーズへの伝播が保証されないため、この形式を採用する。
+    GOOGLE_APPLICATION_CREDENTIALS: /tmp/gcp-credentials.json
+    # 既定は最も弱い MR plan 用 SA。apply と main の plan は variables: で上書きする
+    # （シェル分岐ではなく variables: の上書きで切り替える。
+    # 既定を最弱にしてあるのは、上書きが失われたときに権限昇格ではなく失敗へ倒すため。
+    # GCP_SERVICE_ACCOUNT を外から渡さないこと（Settings > CI/CD の変数も、Run pipeline /
+    # schedule / trigger のパイプライン変数も）。GitLab の優先順位ではどちらもジョブの
+    # variables: より上で、plan と apply が同じ SA に潰れて分離が消える。
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_PLAN_SERVICE_ACCOUNT}"
+  before_script:
+    # 静的検査（setup-gcp-test.spec.sh）が読むのはこのファイル上の値だけ。GCP_ENVIRONMENT は
+    # トップレベル variables なので Run pipeline / schedule / API のパイプライン変数が優先され、
+    # GCP_TF_ROOT と state 名は追従するのに GCP_RUNNER_TAG は追従しない（tags: は解決済み）。
+    # その形は test の Runner・test の SA で staging の root を staging の state へ init する。
+    # staging の rootが入ると -chdir では落ちなくなるので、ここで止める。
+    # validate 2 本は before_script: [] で打ち消すためこのガードも消えるが、認証も state も
+    # 使わないので対象外。
+    - |
+      if [ "${GCP_RUNNER_TAG}" != "gcp/${GCP_ENVIRONMENT}" ]; then
+        echo "GCP_RUNNER_TAG=${GCP_RUNNER_TAG} が gcp/${GCP_ENVIRONMENT} と一致しません（パイプライン変数で GCP_ENVIRONMENT だけ上書きされている可能性）" >&2
+        exit 1
+      fi
+    # 4本は environment_scope（gcp-<環境>-*）で分けるので、environment: の無いジョブや名前が
+    # スコープに一致しないジョブには空で届く。空のまま進むと audience が //iam.googleapis.com/ になり、
+    # STS の 400 だけが返って原因が読めないので、ここで名前を出して落とす。
+    - |
+      if [ -z "${GOOGLE_WORKLOAD_IDENTITY_PROVIDER:-}" ] || [ -z "${GCP_SERVICE_ACCOUNT:-}" ]; then
+        echo "GOOGLE_WORKLOAD_IDENTITY_PROVIDER か GCP_SERVICE_ACCOUNT が空です（environment: ${CI_ENVIRONMENT_NAME:-なし}）" >&2
+        echo "CI 変数の environment scope（gcp-${GCP_ENVIRONMENT}-*）と、このジョブの environment: の名前を確かめてください" >&2
+        exit 1
+      fi
+    # OIDC トークンをファイルに書き出し、external_account 形式の credentials JSON を生成する。
+    # hashicorp/terraform イメージには gcloud が含まれないため、ADC ファイルを手動で作成する。
+    #
+    # 書き込み前に rm -f し umask 077 を敷く。echo > / cat > はシンボリックリンクを辿るため、
+    # 予測可能な /tmp パスに事前にリンクを張られると秘密が別の場所へ書き出され、
+    # エラーにならず exit 0 で素通りする。この before_script は本 MR まで一度も実行されて
+    # いなかった（validate 2 本が before_script: [] で打ち消していた）ため、ここで固める。
+    - |
+      rm -f /tmp/gcp-oidc-token /tmp/gcp-credentials.json
+      umask 077
+      echo "${GITLAB_OIDC_TOKEN}" > /tmp/gcp-oidc-token
+    - |
+      umask 077
+      cat > /tmp/gcp-credentials.json << EOF
+      {
+        "type": "external_account",
+        "audience": "//iam.googleapis.com/${GOOGLE_WORKLOAD_IDENTITY_PROVIDER}",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "credential_source": {
+          "file": "/tmp/gcp-oidc-token",
+          "format": { "type": "text" }
+        },
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SERVICE_ACCOUNT}:generateAccessToken"
+      }
+      EOF
+  after_script:
+    - rm -f /tmp/gcp-oidc-token /tmp/gcp-credentials.json
+
+# GCP infra root（terraform/environments/gcp/${GCP_ENVIRONMENT}/infra）用テンプレート。
+# GCP Runner（$GCP_RUNNER_TAG タグ）が必須（GKE コントロールプレーンへの到達性が要るのは k8s 層のみだが、
+# タグの構成は infra/k8s で揃える。§4.6）。
+.gcp_terraform_infra_base:
+  extends: .gcp_terraform_base
+  tags:
+    - self-hosted
+    - $GCP_RUNNER_TAG
+  before_script:
+    - !reference [.gcp_terraform_base, before_script]
+    - !reference [.gcp_shared, terraform_init_infra]
+
+# GCP のテンプレート・ジョブが共有する断片。複数箇所が同じ手順を踏むものはここに1つだけ書き、
+# 各所から !reference で取る。字面が同じものを複数箇所に書くと、片方だけ変えたときに
+# 気づかれず食い違う（state 名・TERRAFORM_VERSION・KUBECTL_VERSION・クラスタ名規約など。
+# duplicated-source）。before_script の途中に割り込む都合上、実ジョブの属性（extends・image 等）は
+# 持たせず、参照専用のスニペット置き場として使う（GitLab の !reference は job/テンプレートの
+# 任意キーを参照できるため、before_script を丸ごと継承する extends とは別に、断片単位で共有できる）。
+.gcp_shared:
+  # infra root の state。schema:load:gcp も platform 契約（platform_secrets）を読むためにこれで init する。
+  terraform_init_infra:
+    - terraform -chdir="${GCP_TF_ROOT}" init
+        -lockfile=readonly
+        -backend-config="address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME}"
+        -backend-config="lock_address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME}/lock"
+        -backend-config="unlock_address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME}/lock"
+        -backend-config="username=gitlab-ci-token"
+        -backend-config="password=${CI_JOB_TOKEN}"
+        -backend-config="lock_method=POST"
+        -backend-config="unlock_method=DELETE"
+        -backend-config="retry_wait_min=5"
+  terraform_init_k8s:
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" init
+        -lockfile=readonly
+        -backend-config="address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME_K8S}"
+        -backend-config="lock_address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME_K8S}/lock"
+        -backend-config="unlock_address=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME_K8S}/lock"
+        -backend-config="username=gitlab-ci-token"
+        -backend-config="password=${CI_JOB_TOKEN}"
+        -backend-config="lock_method=POST"
+        -backend-config="unlock_method=DELETE"
+        -backend-config="retry_wait_min=5"
+  # google/cloud-sdk image には Terraform 本体も unzip も無い。apt-get install unzip は digest 固定
+  # イメージだとミラー側の版ずれで 404 になりうるため、同梱の python3 で展開する。
+  # 照合する SHA-256 は配布元の SHA256SUMS ではなく、variables の TERRAFORM_LINUX_AMD64_SHA256（直書き）を使う。
+  terraform_cli_install:
+    - curl -sfLO "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+    - echo "${TERRAFORM_LINUX_AMD64_SHA256}  terraform_${TERRAFORM_VERSION}_linux_amd64.zip" | sha256sum --strict -c -
+    - python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall("/usr/local/bin")' "terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+    - chmod +x /usr/local/bin/terraform
+    - rm -f "terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+  # KUBECTL_VERSION は3クラウド共通の1変数。image 同梱の kubectl は使わない。
+  kubectl_install:
+    - curl -sfLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+    - curl -sfLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+    - echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c
+    - chmod +x kubectl && mv kubectl /usr/local/bin/ && rm kubectl.sha256
+    # 同梱 kubectl が /google-cloud-sdk/bin にあり PATH で先に解決されるため、上で入れた版を前に出す。
+    - export PATH="/usr/local/bin:${PATH}"
+  # GKE の kubeconfig を取得する（Google 公式推奨。gke-gcloud-auth-plugin は kubectl 1.26+ の
+  # exec 認証に要り、google/cloud-sdk の debian_component_based に同梱済み）。
+  # project_id / region は、このジョブが実際に触る k8s root 自身の terraform.tfvars
+  # （GCP_TF_ROOT_K8S）を読む。infra root から読むと、2枚の tfvars が食い違ったとき別プロジェクトへ
+  # 触る経路が開く。CI 変数に project_id を出さない理由は infra/README.md 参照。
+  # 資格情報は .gcp_terraform_base が書いた external_account JSON で、参照側は GOOGLE_CREDENTIALS に
+  # その置き場所を宣言しておくこと。impersonate 先の SA が空だと gcloud が分かりにくく落ちるため先に弾く。
+  gke_get_credentials:
+    - |
+      if [ -z "${GCP_SERVICE_ACCOUNT}" ]; then
+        echo "ERROR: GCP_SERVICE_ACCOUNT が空です（GOOGLE_*_SERVICE_ACCOUNT の CI 変数を確認）" >&2
+        exit 1
+      fi
+      GCP_PROJECT_ID="$(sed -n 's/^ *project_id *= *"\([a-z0-9-]*\)".*/\1/p' "${GCP_TF_ROOT_K8S}/terraform.tfvars" | head -1)"
+      GCP_REGION="$(sed -n 's/^ *region *= *"\([a-z0-9-]*\)".*/\1/p' "${GCP_TF_ROOT_K8S}/terraform.tfvars" | head -1)"
+      if [ -z "${GCP_PROJECT_ID}" ] || [ -z "${GCP_REGION}" ]; then
+        echo "ERROR: ${GCP_TF_ROOT_K8S}/terraform.tfvars から project_id / region を読めません" >&2
+        exit 1
+      fi
+      export USE_GKE_GCLOUD_AUTH_PLUGIN=True
+      gcloud auth login --cred-file="${GOOGLE_CREDENTIALS}" --project="${GCP_PROJECT_ID}" --quiet
+      # クラスタ名の真実源は modules/gcp/kubernetes-cluster/main.tf（name_prefix =
+      # "my-infra-${var.environment}" + "-cluster"）。ここはその規約の写しなので、
+      # setup-gcp-test.spec.sh がモジュール側と一致することを静的に照合する。
+      gcloud container clusters get-credentials "my-infra-${GCP_ENVIRONMENT}-cluster" --region "${GCP_REGION}" --project "${GCP_PROJECT_ID}"
+
+# GCP kubernetes root 用テンプレート（MR の plan・terraform_gcp_k8s_plan 専用）。
+# infra state を terraform_remote_state で参照するため TF_VAR_tf_state_* を渡す。
+# GKE コントロールプレーンへの到達性が要る（helm_release の refresh・kubernetes_manifest の GVK 解決。
+# §4.6）ため GCP Runner が必須。
+#
+# image は default（hashicorp/terraform）のまま変えない。以前、Vault へ
+# 到達する2ジョブのための image 差し替え・Terraform curl 導入が、MR の plan（毎MR実行）にも
+# 及んでいる（image が重くなる・外部ダウンロードの失敗点が1つ増える）ことを指摘され、
+# Vault 用の重い設定を .gcp_terraform_k8s_vault_base に切り出した。このテンプレートは
+# 元の形に戻している。
+#
+# kubectl も入れない。この root で kubectl バイナリを叩くのは local-exec（apply 時のみ）
+# と port-forward（Vault へ到達する2ジョブのみ）で、plan 時にクラスターへ問い合わせる provider は
+# providers.tf のインライン host / CA / token で足りる。
+.gcp_terraform_k8s_base:
+  extends: .gcp_terraform_base
+  tags:
+    - self-hosted
+    - $GCP_RUNNER_TAG
+  variables:
+    TF_VAR_tf_state_address: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME}"
+    TF_VAR_tf_state_password: "${CI_JOB_TOKEN}"
+  before_script:
+    - !reference [.gcp_terraform_base, before_script]
+    # このテンプレートは Vault に認証しない（port-forward も login もしない）。その状態で
+    # vault_kubernetes_auth_backend_config が state にあると、provider が版を取れず
+    # nil pointer で panic して plan ごと死ぬ（-refresh=false でも防げない。
+    # terraform/environments/gcp/test/kubernetes/README.md「認証しない plan と provider の panic」）。
+    # 版を渡してその経路を踏ませない。
+    #
+    # 値は plan 対象の root の tfvars から実行時に導出する。ここにタグを直書きすると
+    # Vault を上げたときに片方だけ古くなり、plan だけ別の版で feature gate を判断する。
+    # 読む先は Kyverno の allowed_images で、chart がレンダリングするイメージが
+    # hashicorp/vault:<tag> の1本であることを tfvars 自身が根拠付きで宣言している。
+    # 代入と export を分けるのは export の終了ステータス（常に 0）で空を素通りさせないため。
+    - |
+      VAULT_SERVER_VERSION="$(sed -n 's|^ *"hashicorp/vault:\([0-9][0-9.]*\)\(@sha256:[0-9a-f]\{64\}\)\{0,1\}",*$|\1|p' "${GCP_TF_ROOT_K8S}/terraform.tfvars" | sort -u)"
+      # digest 付き（:<tag>@sha256:...）も読む。タグが2つ以上あれば、どちらを使うか決められないので落とす。
+      if [ -z "${VAULT_SERVER_VERSION}" ] || [ "$(printf '%s\n' "${VAULT_SERVER_VERSION}" | grep -c .)" != 1 ]; then
+        echo "ERROR: ${GCP_TF_ROOT_K8S}/terraform.tfvars の allowed_images から hashicorp/vault のタグを1つに決められません（読めた値: '$(printf '%s' "${VAULT_SERVER_VERSION}" | tr '\n' ' ')'）" >&2
+        echo "       この値が無いと terraform_gcp_k8s_plan は provider の panic で落ちます" >&2
+        exit 1
+      fi
+      export TF_VAR_vault_version_override="${VAULT_SERVER_VERSION}"
+    - !reference [.gcp_shared, terraform_init_k8s]
+
+# GCP kubernetes root で Vault へ到達する2ジョブ（terraform_gcp_k8s_plan_refresh・
+# terraform_gcp_k8s_apply）専用テンプレート。.gcp_terraform_k8s_base を extends しない
+# （before_script は extends では丸ごと置き換わるため、init を最後に置いたまま Vault の
+# kubeconfig/JWT/port-forward 手順を途中に割り込ませられない。両テンプレートに共通する
+# 断片は上の .gcp_shared から !reference で取る）。
+#
+# image を default（hashicorp/terraform）から google/cloud-sdk に差し替えている。
+# plan_refresh / apply が Vault へ到達するには kubectl port-forward の前に GKE の kubeconfig が
+# 要り、それには gcloud container clusters get-credentials が要る（Google 公式推奨）。
+#
+# variant は debian_component_based（以前の alpine + component manager の
+# 実行時インストールから変更）。gke-gcloud-auth-plugin と kubectl が component manager で
+# ビルド時にインストール済みのため、alpine 版で必要だった実行時の
+# `gcloud components install gke-gcloud-auth-plugin` が丸ごと不要になり、digest 固定だけで
+# このコンポーネントも完全に再現可能になる（実行時のネットワーク依存が1つ減る）。
+# kubectl は3クラウド共通の KUBECTL_VERSION に揃えるため、同梱のものを使わず下記で
+# 別途 curl 導入して上書きする。この image の既定 PATH は /google-cloud-sdk/bin が
+# /usr/local/bin より前に来るため、curl 版を有効にするには PATH の明示的な export が要る
+# （下の before_script の kubectl 導入の末尾で行う）。curl は digest 固定の image に同梱のものを使う。
+# 引き換えに image サイズは alpine 版の約9倍（116MB→1.08GB）になる。Terraform 本体・
+# unzip は同梱されないため、下の before_script で curl + checksum 検証 / apt-get で
+# 別途導入する。digest は google/cloud-sdk:584.0.0-debian_component_based のもの。
+# 更新時は https://hub.docker.com/r/google/cloud-sdk/tags で新しい
+# <version>-debian_component_based の digest を確認し、この行と上のコメントを
+# 同じコミットで変えること（自動更新しない。delivery/docker-cosign.md）。
+.gcp_terraform_k8s_vault_base:
+  extends: .gcp_terraform_base
+  image:
+    name: google/cloud-sdk@sha256:2aea593ffc3f2ac0f35840c30316775b5b1f7ba069b2ef64b9371da46ed43eaf # 584.0.0-debian_component_based
+    entrypoint: [""]
+  tags:
+    - self-hosted
+    - $GCP_RUNNER_TAG
+  variables:
+    TF_VAR_tf_state_address: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/${GCP_TF_STATE_NAME}"
+    TF_VAR_tf_state_password: "${CI_JOB_TOKEN}"
+    # 既定は「Vault に触らない」。Vault へ到達させるジョブだけが variables: で上書きする
+    # （GCP_SERVICE_ACCOUNT と同じ形。シェル分岐ではなく variables: の上書き。
+    # SA 名からジョブの意図を推測すると、推測が外れた先が write role になる。
+    # GCP_SERVICE_ACCOUNT と同じ理由で VAULT_LOGIN_MODE も外から渡さないこと（Settings >
+    # CI/CD の変数も、Run pipeline / schedule / trigger のパイプライン変数も）。GitLab の
+    # 優先順位ではどちらもジョブの variables: より上のため、"apply" を渡すと
+    # このテンプレートを継承する側すべてが write role の JWT を要求するようになる
+    # （Vault 側が aud と bound_service_accounts で拒否するため fail-closed には留まるが、
+    # 本 MR が避けている「強い方へ倒れる」向きそのもの）。
+    VAULT_LOGIN_MODE: ""
+    # ADC はこの2ジョブだけ GOOGLE_CREDENTIALS で渡す。vault provider の
+    # auth_login_gcp.credentials が GOOGLE_APPLICATION_CREDENTIALS を既定値に取り、
+    # jwt と ConflictsWith になるため（4.8.0 internal/provider/auth_gcp.go）。
+    # 置いたままだと plan が
+    # 「"auth_login_gcp.0.credentials": conflicts with auth_login_gcp.0.jwt」で落ちる。
+    # 空文字で消えるのは、EnvDefaultFunc が非空のときだけ既定値を採るため。
+    # google provider は GOOGLE_CREDENTIALS でも同じ external_account JSON を受ける。
+    # 値は .gcp_terraform_base が書き出す先と同じであること
+    # （scripts/tests/setup-gcp-test.spec.sh が静的に照合する）。
+    GOOGLE_APPLICATION_CREDENTIALS: ""
+    GOOGLE_CREDENTIALS: /tmp/gcp-credentials.json
+  before_script:
+    - !reference [.gcp_terraform_base, before_script]
+    - !reference [.gcp_shared, terraform_cli_install]
+    # kyverno / external-secrets / gateway-api-crds の local-exec と下の port-forward が kubectl を
+    # 直接呼ぶ。
+    - !reference [.gcp_shared, kubectl_install]
+    - |
+      # この2ジョブは実サーバーから版を取るのが正。固定値が効くと Vault を上げたときに
+      # 嘘が黙って残る。ジョブの variables: には書いていないが、Settings > CI/CD の変数も
+      # Run pipeline / schedule / trigger のパイプライン変数も優先順位が上なので外から入る。
+      # 静的検査はファイルしか見ないため、実行時にも塞ぐ。
+      if [ -n "${TF_VAR_vault_version_override:-}" ]; then
+        echo "ERROR: TF_VAR_vault_version_override が外から渡されています（Vault へ到達するジョブでは使いません）" >&2
+        echo "       Settings > CI/CD の変数と、このパイプラインの変数を確認してください" >&2
+        exit 1
+      fi
+    # kubeconfig の取得は Vault に依存しないため、VAULT_LOGIN_MODE に関わらず行う
+    # （このテンプレートを使うジョブはどちらも Vault へ到達し、port-forward に kubeconfig が要る）。
+    - !reference [.gcp_shared, gke_get_credentials]
+    # 到達方式は NodePort ではなく kubectl port-forward（AWS staging と同じ形）。
+    - |
+      case "${VAULT_LOGIN_MODE}" in
+        "") ;;
+        plan_refresh|apply)
+          # role 名は JWT の aud と同じ1箇所（vault-login-jwt.sh）から取る。ここに role 名を
+          # 書くと aud と別々に育ち、食い違った瞬間に Vault が login を拒否する（
+          # role は plan_refresh と apply で分けてある）。
+          #
+          # 代入と export を分けるのは、export VAR="$(cmd)" が cmd ではなく export の終了
+          # ステータス（常に 0）を返すため。まとめて書くと、署名に失敗しても空のまま素通りし、
+          # role 空 = auth_login_gcp を生成しないと合わさって「Vault に繋がずに
+          # plan/apply が進み、後段で分かりにくく落ちる」形になる。
+          VAULT_LOGIN_ROLE="$(scripts/setup-gcp-test/vault-login-jwt.sh "${VAULT_LOGIN_MODE}" --role-only)" || exit 1
+          VAULT_LOGIN_JWT="$(scripts/setup-gcp-test/vault-login-jwt.sh "${VAULT_LOGIN_MODE}")" || exit 1
+          if [ -z "${VAULT_LOGIN_ROLE}" ] || [ -z "${VAULT_LOGIN_JWT}" ]; then
+            echo "ERROR: vault-login-jwt.sh が role 名または JWT を返しませんでした（${VAULT_LOGIN_MODE}）" >&2
+            exit 1
+          fi
+          export TF_VAR_vault_login_role="${VAULT_LOGIN_ROLE}"
+          export TF_VAR_vault_login_jwt="${VAULT_LOGIN_JWT}"
+          kubectl port-forward svc/vault -n vault 8200:8200 &
+          echo $! > /tmp/vault_pf.pid
+          # 終了コードではなく HTTP ステータスで見る。curl -s は HTTP が何であれ 0 を返し、
+          # /v1/sys/health は未初期化で 501・sealed で 503 を返すため、終了コードだけだと
+          # 「port-forward は張れたが Vault は使えない」を ready と誤判定する。
+          # svc/vault は publishNotReadyAddresses: true なので、この2状態は実際に起こる。
+          # GCP（values-gcpckms.yaml）は単一ノード構成なので 200 = initialized かつ unsealed
+          # かつ active に限定してよい。AWS staging は raft HA（3レプリカ）で standby も
+          # 正常のため、そちら（.terraform_base）は 200/429/473 を受ける形に分けている
+          # （同じ字面に揃えるのが目的化して前提の違いを潰さないよう、判定コードは共通化しない）。
+          VAULT_READY=false
+          for i in $(seq 1 30); do
+            VAULT_HEALTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 http://localhost:8200/v1/sys/health || true)"
+            [ "${VAULT_HEALTH_CODE}" = "200" ] && VAULT_READY=true && break
+            sleep 2
+          done
+          if [ "${VAULT_READY}" = "true" ]; then
+            export TF_VAR_vault_address="http://localhost:8200"
+            echo "Vault address: ${TF_VAR_vault_address} (via kubectl port-forward)"
+          else
+            echo "ERROR: Vault not ready via port-forward after 60s (last /v1/sys/health: ${VAULT_HEALTH_CODE:-no response}). vault.enabled=true のため続行不可。" >&2
+            echo "       501=未初期化 / 503=sealed / 応答なし=Pod が無いか port-forward が張れていない。" >&2
+            echo "       初回は人が手元で bootstrap する必要がある（terraform/environments/gcp/${GCP_ENVIRONMENT}/kubernetes/README.md）。" >&2
+            exit 1
+          fi
+          ;;
+        *)
+          echo "ERROR: VAULT_LOGIN_MODE=${VAULT_LOGIN_MODE} は未知の値です（空 / plan_refresh / apply のみ）" >&2
+          exit 1
+          ;;
+      esac
+    - !reference [.gcp_shared, terraform_init_k8s]
+  after_script:
+    - !reference [.gcp_terraform_base, after_script]
+    - |
+      if [ -f /tmp/vault_pf.pid ]; then
+        kill "$(cat /tmp/vault_pf.pid)" 2>/dev/null || true
+        rm -f /tmp/vault_pf.pid
+      fi
+    # gcloud auth login が ~/.config/gcloud に、get-credentials が ~/.kube/config に
+    # 資格情報を書く。docker executor ではコンテナごと捨てられるが、.gcp_terraform_base が
+    # /tmp の資格情報をわざわざ消しているのと扱いを揃える（shell executor に移すと差が出る）。
+    - rm -rf "${HOME}/.kube" "${HOME}/.config/gcloud"
+
+# GCP CLI + kubectl が必要な ops ジョブ用（schema:load:gcp など）。.aws_kubectl_base と対称の
+# 位置づけ。WIF 認証は .gcp_terraform_base を extends。image は
+# .gcp_terraform_k8s_vault_base と同じ digest 固定の google/cloud-sdk を流用する
+# （新しい image を増やすと更新対象が1つ増えるため、既に検証済みのものを再利用する）。
+# kubectl 導入と kubeconfig 取得は .gcp_terraform_k8s_vault_base と同じ断片（.gcp_shared）を使う。
+.gcp_kubectl_base:
+  extends: .gcp_terraform_base
+  image:
+    name: google/cloud-sdk@sha256:2aea593ffc3f2ac0f35840c30316775b5b1f7ba069b2ef64b9371da46ed43eaf # 584.0.0-debian_component_based
+    entrypoint: [""]
+  tags:
+    - self-hosted
+    - $GCP_RUNNER_TAG
+  variables:
+    # gke_get_credentials が gcloud に渡す資格情報の置き場所（.gcp_terraform_base の書き出し先）。
+    GOOGLE_CREDENTIALS: /tmp/gcp-credentials.json
+  before_script:
+    - !reference [.gcp_terraform_base, before_script]
+    - !reference [.gcp_shared, kubectl_install]
+    - !reference [.gcp_shared, gke_get_credentials]
+  after_script:
+    - !reference [.gcp_terraform_base, after_script]
+    - rm -rf "${HOME}/.kube" "${HOME}/.config/gcloud"
+
+terraform_fmt:
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  script:
+    # terraform fmt はプロバイダー認証・init 不要のため terraform/ 以下を一括チェックする
+    - terraform -chdir="terraform" fmt -check -recursive
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/**/*
+        - .gitlab-ci.yml
+    - &rule_push_non_main
+      if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+    - &rule_push_main
+      if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - &rule_web
+      if: '$CI_PIPELINE_SOURCE == "web"'
+
+kustomize_lint:
+  stage: test
+  tags: *tags_shared
+  # デフォルトイメージ（hashicorp/terraform:1.14.8 / Alpine）を使用
+  # kubectl kustomize と busybox のコマンドしか使わないため
+  # terraform イメージで十分（このイメージの busybox sh で実行確認済み）
+  script:
+    # kubectl インストール（terraform イメージは Alpine ベースで kubectl を含まない）。
+    # 取得は image 同梱の busybox wget（apk の curl は版を固定できない）
+    - wget -q -O kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+    - wget -q -O kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+    - echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c
+    - chmod +x kubectl && mv kubectl /usr/local/bin/ && rm kubectl.sha256
+    # test/kong は base + overlays/<cloud>。ビルドが通ることだけでは不足で、
+    # patch が当たらなくても kustomize は exit 0 のまま黙って patch を捨てる場合がある
+    # （patches[].target: 形式が該当）。描画結果に必要な設定が残っているかまで検査する。
+    #
+    # 検査本体はこのファイルにインラインで書かず scripts/ に置く。ここに書くと
+    # 検出力を落とす編集を誰も検出できず、shellcheck ジョブの対象にも入らず、
+    # 「わざと壊して落ちること」を再実行可能な形で残せないため。
+    - sh scripts/check-kong-kustomize.sh
+    # 上の検査が本当に見ているかを、マニフェストを1箇所ずつ壊して確かめる。
+    # 実ファイルは触らず一時ディレクトリの複製を壊す。kubectl を要するため
+    # setup_test_mutation_gcp 等（alpine・kubectl 無し）ではなくこのジョブに置いている。
+    - sh scripts/tests/check-kong-kustomize.mutation.sh
+    # Kong の KONG_TRUSTED_IPS（入口の L7 LB が接続してくる範囲）が、infra 層のパブリックサブネットの
+    # CIDR（AWS）・Google のプロキシの範囲（GCP）と一致するか。広すぎると X-Forwarded-For の偽装が通り、
+    # 狭すぎると全員が LB の IP に見える。どちらも apply は通る。
+    - sh scripts/check-kong-trusted-ips.sh
+    # scalardb: values-db-*.yaml の参照整合性チェック（Terraform の対応表 → 実ファイル）。
+    # 過去に「ファイル名をリネームしたのに参照側の更新を忘れる」事故があったため、
+    # ENVIRONMENT やビルド結果に依存しない静的チェックとして追加する。
+    - |
+      rc=0
+      # 1) terraform/modules/kubernetes/scalardb/main.tf の db_type_values_file 対応表 → 実ファイル
+      for name in $(sed -n '/db_type_values_file = {/,/}/p' \
+            terraform/modules/kubernetes/scalardb/main.tf \
+          | sed -n 's/.*= *"\([^"]*\)".*/\1/p'); do
+        f="terraform/charts/scalardb/values-db-${name}.yaml"
+        if [ ! -f "$f" ]; then
+          echo "ERROR: main.tf の db_type_values_file が参照する $f が存在しません"
+          rc=1
+        fi
+      done
+      if [ "$rc" -ne 0 ]; then
+        exit 1
+      fi
+    - 'echo "kustomize_lint - scalardb values-db-*.yaml 参照整合性チェック通過"'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - kubernetes/test/kong/**/*
+        - terraform/policies/kong/**/*
+        - terraform/charts/scalardb/**/*
+        - terraform/modules/kubernetes/scalardb/main.tf
+        # 検査本体と負のテスト。ジョブ定義を変えなくても検出力は変わりうる
+        - scripts/check-kong-kustomize.sh
+        - scripts/tests/check-kong-kustomize.mutation.sh
+        - scripts/check-kong-trusted-ips.sh
+        # openid-connect の issuer のレルム名の照合先（local.keycloak_realm）。変えるとこの検査が落ちるべき
+        - terraform/environments/*/test/kubernetes/main.tf
+        - scripts/setup-gcp-test/apply-kong.sh
+        - .gitlab-ci.yml
+    - *rule_push_non_main
+    - *rule_push_main
+
+# terraform/policies/ の Kyverno ポリシーを kyverno test で検査する。
+# 公式 CLI イメージは distroless でシェルが無いため、default.image にバイナリを入れて使う。
+kyverno_policy_test:
+  stage: test
+  tags: *tags_shared
+  variables:
+    # クラスタの Kyverno（tfvars の helm_charts.kyverno、chart 3.9.1）と同じ版にすること
+    KYVERNO_CLI_VERSION: "v1.19.1"
+    # linux_x86_64 の tarball の sha256。配布元の checksums.txt と照合すると、配布元ごと
+    # 差し替えられたときに気づけないため、ここに固定する。版を上げたら手元で
+    # cosign verify-blob（*.tar.gz.sigstore.json、release.yaml@refs/tags/<版>）を通してから値を取り直す。
+    KYVERNO_CLI_SHA256: "b38228f367fc0fdc2b08f4c83ea50ac5f16c60ff8d62d76a66157c33c47b70ae"
+  script:
+    # kyverno test はテスト 0 件・テストの無いポリシーがあっても exit 0 なので、先に網羅を見る
+    - sh scripts/check-kyverno-policy-tests.sh
+    - sh scripts/tests/check-kyverno-policy-tests.mutation.sh
+    # 公式から無改変で置いたディレクトリが、取得時の sha256 から変わっていないか
+    - sh scripts/check-kyverno-policy-upstream.sh
+    - sh scripts/tests/check-kyverno-policy-upstream.mutation.sh
+    - wget -q "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_CLI_VERSION}/kyverno-cli_${KYVERNO_CLI_VERSION}_linux_x86_64.tar.gz"
+    - >-
+      echo "${KYVERNO_CLI_SHA256}  kyverno-cli_${KYVERNO_CLI_VERSION}_linux_x86_64.tar.gz" | sha256sum -c -
+      || { echo "ERROR: kyverno CLI の sha256 が KYVERNO_CLI_SHA256 と違う。KYVERNO_CLI_VERSION を上げたなら、変数のコメントの手順で KYVERNO_CLI_SHA256 も取り直すこと" >&2; exit 1; }
+    - tar -xzf "kyverno-cli_${KYVERNO_CLI_VERSION}_linux_x86_64.tar.gz" kyverno
+    - ./kyverno test terraform/policies/tests --remove-color > kyverno-test.log 2>&1 || { cat kyverno-test.log; exit 1; }
+    - cat kyverno-test.log
+    # namespaceSelector で外れたケースは期待値が fail でも Excluded として合格に数えられるため落とす
+    - sh scripts/check-kyverno-test-log.sh kyverno-test.log
+    - sh scripts/tests/check-kyverno-test-log.mutation.sh kyverno-test.log
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/policies/**/*
+        - scripts/check-kyverno-policy-tests.sh
+        - scripts/tests/check-kyverno-policy-tests.mutation.sh
+        - scripts/check-kyverno-policy-upstream.sh
+        - scripts/tests/check-kyverno-policy-upstream.mutation.sh
+        - scripts/check-kyverno-test-log.sh
+        - scripts/tests/check-kyverno-test-log.mutation.sh
+        - .gitlab-ci.yml
+    - *rule_push_main
+
+# scripts/ 配下は set -euo pipefail 前提の bash だが、変数名のtypoや未定義変数参照は
+# bash -n（構文チェック）では検出できない。ops:overnight-test/ops:chaos-test は週次
+# Scheduled Pipeline でしか動かないため、こうした不具合は次回の夜間実行まで気づけない。
+#
+# 対象は scripts/ 配下の全スクリプト。ファイルを列挙せず集めるのは、
+# 新規スクリプトを追加したときに検査対象への追加を忘れても自動で含めるため。
+# globではなくfindなのは、下の rules.changes（scripts/**/*.sh）と探索の深さを揃えるため。
+# 2階層固定のglobだと scripts/<新ディレクトリ>/foo.sh がジョブは起動するのに検査されず緑になる。
+#
+# イメージは stable ではなく版を固定する。浮動タグだとコード変更なしに検査内容が変わり、
+# 無関係なMRのパイプラインが赤くなる。上げるときは手元の shellcheck も同じ版に揃えること
+# （README.md の「ローカル開発ツール」も同時に更新する）。
+shellcheck:
+  stage: test
+  tags: *tags_shared
+  image: koalaman/shellcheck-alpine:v0.11.0
+  script:
+    - shellcheck -x $(find scripts -type f -name '*.sh' | sort)
+    # plan ステージの全ジョブが needs: を持つことと、apply ステージの全ジョブが
+    # environment: と script: 先頭の main 先頭確認を持つことを検査する。emr:start の
+    # main 先頭確認と、.apply_guard の中身も見る。どれも書き忘れてもパイプラインは緑のまま終わる。
+    - sh scripts/check-ci-plan-needs.sh
+    # main 先頭確認（scripts/ci/check-main-head.sh）が、不一致・読めない・空を止めることを固定する。
+    - sh scripts/tests/check-main-head.spec.sh
+    # 上の検査が本当に見ているかを、.gitlab-ci.yml を複製して1箇所ずつ壊して確かめる。
+    - sh scripts/tests/check-ci-plan-needs.mutation.sh
+    # .tf の <<- にシェルのヒアドキュメントとテンプレート指令が同居すると、終端が認識されず
+    # local-exec が何も実行せずに exit 0 で終わる。bash -n も validate も通るのでここで止める。
+    - sh scripts/check-tf-heredoc-directive.sh
+    - sh scripts/tests/check-tf-heredoc-directive.mutation.sh
+    # HashiCorp の配布物の固定（イメージ digest・Terraform zip の SHA-256 照合・-lockfile=readonly。HCSEC-2026-64）が
+    # 書き戻されていないか。書き戻しても他のジョブは緑のまま通る。
+    - sh scripts/ci/check-hashicorp-pins.sh
+    - sh scripts/tests/check-hashicorp-pins.spec.sh
+    # 手動起動で ENVIRONMENT を選ばせる形（値を持たない変数・workflow:rules の絞り込み・
+    # 既定の環境へ倒さない書き方）が崩れていないか。崩れても緑のまま staging に向く。
+    - sh scripts/check-ci-environment-explicit.sh
+    - sh scripts/tests/check-ci-environment-explicit.mutation.sh
+    # terraform_module_test のガードが効いているか（偽の terraform で流す）
+    - sh scripts/tests/check-terraform-module-tests.mutation.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - scripts/**/*.sh
+        # ジョブ定義（対象globやshellcheckイメージのバージョン）を変えるMRでも検査を走らせる
+        - .gitlab-ci.yml
+        # check-tf-heredoc-directive.sh の検査対象。
+        - terraform/**/*.tf
+    - *rule_push_non_main
+    - *rule_push_main
+
+# 環境構築スクリプト（AWS 版の setup スクリプト / GCP の setup-gcp-test）の preflight・
+# 停止ポイント・べき等性は、正常系を流すだけでは効いているか分からない。
+# 外部コマンドをスタブして異常系を確認する。
+# lint とは分けている。落ちたときに lint の失敗なのかテストの失敗なのかが
+# ジョブ名で分かるようにするため。
+setup_test_spec:
+  stage: test
+  tags: *tags_shared
+  image: alpine:3.23.3
+  # spec だけのジョブ（数分。Runner の混み具合で 10 分を超えることもある）。変異テストは
+  # setup_test_mutation_aws / setup_test_mutation_gcp に分けてある。同じジョブに
+  # 置くと、変異テストが timeout・canceled になったとき、その前に流れた spec の結果まで
+  # MR に残らず（以前、GCP の spec 521 件が CI で一度も流れていなかった）、変異テストの
+  # 後ろにあった env-gcp.spec.sh は一度も流れなかった。spec は全部
+  # ここに置く。増やしたら変異テストのジョブの needs も見直すこと。
+  before_script:
+    # openssl: setup-gcp-test.spec.sh が put-vault-secrets.sh の案内のパスワード生成の行（openssl rand）を
+    # 実際に流して長さを見る。無いと空の値になって落ちる。変異テストも変異前に spec を流すので同じものを入れる
+    # git: 下の --anchors が、差分モードの git を使う経路の自己診断を一時リポジトリで流す。
+    # 無いとその自己診断は省かれ、完走しないことがある変異テストのジョブでしか見られない
+    - apk add --no-cache bash git openssl python3 >/dev/null
+  script:
+    # Runner の作成・検査の共有ライブラリ（AWS / GCP の両方が使う）。偽の GitLab に向けて見る。
+    # 変異テスト（gitlab-runner.mutation.sh）は平日 22:30 の全件実行（setup_test_mutation_full）で流す。
+    - bash scripts/tests/gitlab-runner.spec.sh
+    - bash scripts/tests/setup-gcp-test.spec.sh
+    # GCP の変異の件数（EXPECTED_MUTATIONS）・置換対象・打ち切りの静的な自己診断だけを見る
+    # （spec は回さない。十数秒）。変異テストのジョブは完走しないことがあり、並行 MR の合流で
+    # 件数がずれても（両側が同じ値に変えた行は git が衝突させない）そちらでは気づけないため。
+    - bash scripts/tests/setup-gcp-test.mutation.sh --anchors
+    # GCP 環境の停止・起動。gcloud / kubectl をスタブして順序と異常系を見る。
+    - bash scripts/tests/env-gcp.spec.sh
+    # GCP の WIF 変数4本の environment scope の確認。glab をスタブして * の残りと欠けを見る。
+    - bash scripts/tests/verify-gcp-ci-variable-scope.spec.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &setup_test_spec_changes
+        - scripts/setup-gcp-test.sh
+        - scripts/setup-gcp-test/**/*.sh
+        # AWS と GCP の構築スクリプトが共有する Runner の作成・検査（gitlab-runner.sh と、実体の
+        # gitlab_runner.py）。ライブラリだけを変える MR でも、両方の spec が回ること。
+        - scripts/lib/**/*
+        # env-gcp.sh は setup-gcp-test/lib を読み、start は infra の terraform.tfvars から
+        # 台数を読む（どちらも下の行で当たる）。
+        - scripts/env-gcp.sh
+        - scripts/env-gcp/**/*.sh
+        # 変異テスト 2 本はこの一覧を *setup_test_spec_changes で取るので、この行だけを触る MR でも手で流す
+        # ボタンが出る（変異テストはこのスクリプトを読まない）。分けるには一覧を別に持つ必要があり、
+        # 変更の頻度が低いので許容する。
+        - scripts/verify-gcp-ci-variable-scope.sh
+        # spec と、偽の GitLab（fake-gitlab.py）。.sh だけだと python の変更で起動しない。
+        - scripts/tests/**/*
+        # GCP 版の spec は terraform 側の値（versions.tf のピン、global の tfvars、
+        # infra の required_apis、各 root の tfvars の project_id）を読んで照合するため、
+        # そちらの変更でも回す。
+        # 末尾は **/* であること。GitLab は File.fnmatch?(..., FNM_PATHNAME) で照合するため、
+        # 末尾が素の ** だと / をまたがず、直下のファイルにしか当たらない。今はどの root も
+        # 平坦なので当たるが、サブディレクトリができた瞬間に黙って起動しなくなる。
+        - terraform/global/gcp/**/*
+        # 環境 root は test だけを名指ししない。terraform_gcp_* 側は既に gcp/**/* で
+        # 拾っており、ここだけ test リテラルだと staging root ができた直後に
+        # 「staging root だけを触る MR で spec が起動しない」形になる。
+        - terraform/environments/gcp/**/*
+        # spec はモジュール側の resource 名・for_each・moved・crypto_keys の既定値・
+        # secret_id の受け渡しも直接読む。モジュールだけを触る MR（0393bebb が
+        # まさにこの形）で起動しないと、この spec は「事故が起きた時にだけ走らない
+        # 検査」になる。読んでいるモジュールを列挙すると spec が対象を増やしたときに
+        # 片方だけ古くなるため、GCP モジュール全体を対象にする（実行は alpine + bash で数秒）。
+        - terraform/modules/gcp/**/*
+        # spec は Vault の role 名（vault_gcp_auth_backend_role.*.role）を読んで
+        # vault-login-jwt.sh の VAULT_ROLE と突き合わせる。この role は
+        # modules/vault から modules/gcp/vault-auth に切り出されたため、上の gcp/**/* で
+        # 当たる。spec は modules/vault の他の内容（KV/ポリシー等）は読まないため、
+        # modules/vault/**/* はここには含めない。
+        # spec は put-vault-secrets.sh が登録するキー名を kong-konnect / keycloak / keycloak-config-cli の
+        # ExternalSecret（remoteRef.property）と突き合わせる。
+        # modules/kubernetes はクラウド非依存なので上の gcp/**/* には当たらない。
+        - terraform/modules/kubernetes/**/*
+        # spec は apply-kong.sh が待つ Control Plane のオブジェクト名を
+        # kubernetes/test/kong/components/konnect/control-plane.yaml のリテラルと
+        # 突き合わせる。マニフェストだけを触る MR で起動しないと、
+        # スクリプトが存在しないオブジェクトを待つ形を静的に検出できない。
+        - kubernetes/test/kong/**/*
+        # ジョブ定義を変えたときも回して、ジョブ自体が動くことを確かめる
+        - .gitlab-ci.yml
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+      changes: *setup_test_spec_changes
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *setup_test_spec_changes
+
+setup_test_mutation_gcp:
+  stage: test
+  tags:
+    - self-hosted
+    - $GCP_RUNNER_TAG
+  image: alpine:3.23.3
+  needs:
+    - job: setup_test_spec
+      artifacts: false
+  # setup_test_mutation_aws と同じ理由で 120 分。
+  # MUTATION_JOBS を上げる方向は、下のコメントのとおり 2 vCPU では 4 が頂点で使えない。
+  timeout: 120m
+  variables:
+    # GCP 側の変異テストはリポジトリを複製して並列に回す。その複製の本数。
+    # ランナーの 2 vCPU では 4 が頂点で、6 にすると落ちる（測り方と数値は
+    # scripts/tests/setup-gcp-test.mutation.sh の detect_jobs に書いてある）。
+    # nproc 任せにしないのは、コンテナの nproc が cgroup の CPU 制限を見ずに
+    # ホストのコア数を返すため。
+    # このジョブは gcp-test(e2-medium、2 vCPU)にだけ載る（専有ではない。上のコメント）。
+    # 型を変えたら測り直すこと。
+    MUTATION_JOBS: "4"
+    # 差分の基準（MR の merge base・push 前の main の先頭）が clone に入っていること。既定の
+    # 深さ（プロジェクト設定の 20）だと、20 コミットを超える MR では merge base が無く、
+    # 「clone に無い」で毎回全件に倒れる。リポジトリは .git で約 11MB なので浅くしない。
+    # clone にするのは、同じ Runner の他のジョブが深さ 20 で fetch した作業ディレクトリが
+    # 残っていると、fetch では浅いまま（深さ 0 の fetch は浅い境界を戻さない）になるため。
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "0"
+  before_script:
+    # git: --diff-base が git diff で差分を取る。無いと「git コマンドがありません」で毎回全件に倒れる
+    - apk add --no-cache bash git openssl python3 >/dev/null
+  script:
+    # 差分に関係する変異だけを回す。基準は MR では merge base、main への push では
+    # push 前の main の先頭。変数を YAML で選ばず pipeline source で分けるのは、MR のパイプラインの
+    # CI_COMMIT_BEFORE_SHA を当てにしないため（MR で merge base が取れなかったときに、別の
+    # コミットを基準にせず空のまま渡して全件に倒す）。値が空・すべて 0（ブランチの最初の push）・
+    # clone に無いときは、変異テストの側で全件に倒す。どちらになったかはログの先頭に出る。
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        MUTATION_DIFF_BASE="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+      else
+        MUTATION_DIFF_BASE="${CI_COMMIT_BEFORE_SHA:-}"
+      fi
+    - bash scripts/tests/setup-gcp-test.mutation.sh --diff-base "$MUTATION_DIFF_BASE"
+  # rules を写す理由と、手動にする理由は setup_test_mutation_aws と同じ。
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *setup_test_spec_changes
+      when: manual
+      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+      changes: *setup_test_spec_changes
+      when: manual
+      allow_failure: true
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *setup_test_spec_changes
+      when: manual
+      allow_failure: true
+
+# ============================================================
+# 変異テストの全件実行（平日 22:30 JST）
+# 変異テストの正本。GCP（setup-gcp-test）・AWS（setup-test）・Runner の共有ライブラリ（gitlab-runner）の
+# 3 本を全件で順に流す。MR と main への push の変異テストは手動（setup_test_mutation_aws の上のコメント）で、
+# 自動で流れるのはここだけ（走らなかった夜は通知が来ない。下の notify:mutation-full のコメント）。gitlab-runner の変異テストは MR のジョブを持たず、CI で流れるのもここだけ。
+# 1 本が落ちても残りは流し、ジョブの終了コードは最初に落ちた 1 本のもの。どれが落ちたかは
+# mutation-full.log の「### mutation-full: <名前> rc=<終了コード>」の行と、通知の本文に出る。
+# 結果は成功・失敗とも Slack（SLACK_WEBHOOK_MONITORING）に出す。
+#
+# GitLab Schedules 設定:
+#   Cron: 30 22 * * 1-5（Asia/Tokyo。平日 22:30 JST）
+#   Variables: MUTATION_JOB=full
+#   Branch: main
+# 手で流す: 上のスケジュールを Schedules の「Run」で流す。main 以外のブランチで流すとき（マージ前の確認・
+#   spec の check を消して MISS を出す陽性対照）は、そのブランチに無効のスケジュール（変数 MUTATION_JOB=full）を
+#   作って「Run」し、終わったら消す。rules に web（Run pipeline）を持たないのはこのため。web のパイプラインは
+#   workflow が ENVIRONMENT を要り、web の rules を持つ 3 クラウドの plan（terraform_*_plan。main では
+#   *_plan_refresh）が manual ではなく自動で走る。AWS は ENVIRONMENT=staging の state lock と staging の
+#   Runner を、GCP・Azure は GCP_ENVIRONMENT / AZURE_ENVIRONMENT（test）の state lock と Runner を取る。schedule のパイプラインなら、MUTATION_JOB を見るこの 2 つのジョブしか作られない
+#   （取り込んだセキュリティテンプレートのジョブは除く）。
+#   SLACK_WEBHOOK_MONITORING は Protected なので、保護されていないブランチでは空になり、通知のジョブは
+#   「未設定」で落ちる。そのときの本文はジョブログ（printf の行）で確かめる。Slack に届くかは main で確かめる。
+#   通知を通すために Protected を外さないこと（MR ブランチのどのジョブからも Webhook を読めるようになる）。
+#
+# 夜に流すのは、日中の aws-test を空けるため。変異テストは外部コマンドをすべてスタブして
+# コンテナの中だけで走るので、EKS / GKE が止まっていても結果は変わらない。夜間に止まるのは
+# EKS のノードグループと RDS（env:stop）と gcp-test の Runner VM で、aws-test の EC2 は止まらない。
+# 22:30 に始め、その日にマージした分の結果が始業前に Slack に届く（3 本を aws-test で流した実測は約 342 分。
+# 一時スケジュール、あるパイプライン。22:35 開始・04:18 終了）。
+# 22:30 なのは、aws-test に載る夜のスケジュール 2 本（ENVIRONMENT=test の env:stop が 21:00、
+# emr:stop が 22:00。どちらも毎日）を先に終わらせるため。全件実行が先に載ると、停止はその後ろで
+# 翌朝まで待ち、その間 EKS のノード・RDS・EMR が動き続ける。
+# aws-test に載る夜のスケジュールを足すときは、この時刻より前に終わるようにすること。
+# 残る経路: 夜に停止が落ちて Retry・Run pipeline で止め直すと、全件実行の後ろに並ぶ（止め直すときは
+# 先に全件実行のジョブを Cancel する。その夜は通知が来ないので、取り消した人が Slack に一言書く。
+# 下の notify:mutation-full のコメント）。22:00 の emr:stop がスケジューラの遅れで 22:30 より後に
+# 始まると、全件実行と順番を取り合う。
+#
+# Runner は aws-test（self-hosted + test）に固定する。夜の gcp-test は夜間停止中で載らない。
+# tags_shared だと staging の Runner の枠を最大 720 分占め得る。代償:
+#   - aws-test は実効並列 1。走っている間に手で流した test の plan / apply と
+#     AWS の変異テストは待つ。09:00 の AWS test の env:start も、終わるまで待つ（timeout まで延びると
+#     10:30 まで約 90 分）
+#   - aws-test の EC2（t3.medium、2 vCPU）には他のプロジェクトの Runner も同居する
+#     （terraform/environments/aws/test/infra の extra_runners）。並列の上限は Runner ごとなので、
+#     そちらのジョブと CPU を取り合い、互いに遅くなる
+# timeout は 720 分。3 本の実測は約 342 分（上）で、内訳は事前の見積り（GCP 約 265 分 ＋ AWS 約 65 分 ＋
+# gitlab-runner 約 13 分）とほぼ一致した。ログに 1 本ごとの時刻は出ていない。timeout は別の作業で決め直す。
+# ============================================================
+setup_test_mutation_full:
+  stage: test
+  tags:
+    - self-hosted
+    - test
+  image: alpine:3.23.3
+  needs: []
+  timeout: 720m
+  variables:
+    # aws-test は t3.medium（2 vCPU）で、gcp-test（e2-medium、2 vCPU）と同じく 4 にする。
+    # 測り方は scripts/tests/setup-gcp-test.mutation.sh の detect_jobs。読むのは GCP の変異テストだけ
+    # （AWS と gitlab-runner は直列で回す）。
+    MUTATION_JOBS: "4"
+    # script をジョブの timeout より前に切り、after_script と artifacts のアップロードの時間を残す。
+    # ジョブの timeout で切れると、artifacts は when: always でもアップロードされず、after_script も走らない
+    # （mutation-full.log が消え、どこまで進んだかを後から見られない）。.env_gcp_notify と同じ手当て。
+    # ジョブの timeout はイメージの取得・clone も含むので、残りの 10 分はそれらとアップロードで分け合う。
+    RUNNER_SCRIPT_TIMEOUT: 705m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 5m
+  before_script:
+    - apk add --no-cache bash openssl python3 >/dev/null
+  script:
+    # 判定結果を mutation-full-result.txt に書き、後ろの notify:mutation-full が読む。
+    # 途中で切れたときは、下の after_script が「途中で切れた」と書く（時間切れなら、ここで書いた結果も上書きする）。
+    # マージ前に timeout を縮めたブランチで、script の時間切れの後に after_script が走り artifacts が
+    # 上がり、通知のジョブが走ることを実測した。取り消したときは通知のジョブ自体が走らない（下の notify:mutation-full）。
+    # busybox の sh には PIPESTATUS が無いので、終了コードはファイルで受け取る。|| で受けるのは、Runner の set -e で { } ごと抜けて
+    # ファイルを書かず、見逃しが「結果が無い」に化けるのを防ぐため。
+    # 3 本の境目に「### mutation-full: <名前>」の行を出し、summarize が 1 本ずつ集計する。並びと行の形は
+    # setup-gcp-test.spec.sh（ci_mutation_full_wired）が見る。
+    - |
+      { r=0
+        for t in setup-gcp-test setup-test gitlab-runner; do
+          printf '### mutation-full: %s\n' "$t"
+          p=0; bash "scripts/tests/${t}.mutation.sh" || p=$?
+          printf '### mutation-full: %s rc=%s\n' "$t" "$p"
+          [ "$r" -ne 0 ] || r="$p"
+        done
+        echo "$r" > mutation-full.rc; } 2>&1 | tee mutation-full.log
+      rc="$(cat mutation-full.rc)"
+      bash scripts/tests/mutation-full-report.sh summarize mutation-full.log "$rc" > mutation-full-result.txt
+      cat mutation-full-result.txt
+      exit "$rc"
+  # 途中で切れたときは、結果のファイルに cut=<CI_JOB_STATUS> を書き、通知の本文で時間切れ（timedout。
+  # .env_gcp_notify のコメント）とそれ以外を分ける。
+  # - 時間切れ（timedout）は、結果のファイルがあっても上書きする。script の時間切れでは子プロセスだけが
+  #   SIGTERM で落ち（変異テストのスクリプトの rc は 143 とは限らない。下の last= のコメント）、外側の bash は最後まで走って「終了コード 1・変異前の spec が落ちた」の結果を
+  #   書いてしまう。その結果は時間切れを隠す
+  # - それ以外は、ログはあるが終了コードのファイルが無い（変異テストの途中で止まった）ときだけ書く。
+  #   before_script で落ちたときはログが無いので書かず「結果がありません」のまま
+  # after_script は script と別のシェルで走るので、before_script で足した bash には頼らず sh で書く。
+  # 条件の出し分けは spec（ci_mutation_full_after_script）がこのブロックを取り出して流して確かめる。
+  after_script:
+    - |
+      if [ "${CI_JOB_STATUS:-}" = "timedout" ]; then
+        printf 'cut=timedout\n' > mutation-full-result.txt
+      elif [ ! -e mutation-full-result.txt ] && [ -e mutation-full.log ] && [ ! -e mutation-full.rc ]; then
+        printf 'cut=%s\n' "${CI_JOB_STATUS:-unknown}" > mutation-full-result.txt
+      else
+        exit 0
+      fi
+      # どの 1 本の途中で切れたか。区切りの行（### mutation-full: <名前> と ... <名前> rc=<rc>）から、rc の行が無いか
+      # rc が 0 でない最初の 1 本を取り、通知の本文に出す。最後に始まった 1 本では足りない: 時間切れでは
+      # 子プロセスだけが落ち、ループは次の 1 本へ進むので、切れた本人より後の 1 本を指す。rc=143 とも決めない:
+      # SIGTERM を受けるのは shard で、変異テストのスクリプト自身は「変異前の spec が落ちた」で rc=1 になる。
+      # 代償: 先に別の 1 本が本当に落ちていた夜は、その 1 本を指す（所要の 8 割が GCP の先頭なので、切れるなら
+      # そこの途中がほとんど。時間切れの本文は断定せず「途中の可能性」と言い、どの 1 本が落ちたかはログの
+      # 「### mutation-full: <名前> rc=」の行で確かめる）。
+      # 当てはまる 1 本が無ければ（3 本とも rc=0 で終わってから切れた）書かない。
+      # 時間切れでは結果のファイルを上書きするので、先に終わった 1 本の見逃しの件数は本文に出ない（ログの artifact にある）。
+      last="$(awk '
+        /^### mutation-full: [A-Za-z0-9_.-]+$/ { if (!($3 in seen)) { seen[$3] = 1; order[++n] = $3 } }
+        /^### mutation-full: [A-Za-z0-9_.-]+ rc=[0-9]+$/ { prc[$3] = $4 }
+        END { for (i = 1; i <= n; i++) if (!(order[i] in prc) || prc[order[i]] != "rc=0") { print order[i]; exit } }
+      ' mutation-full.log 2>/dev/null)"
+      [ -z "$last" ] || printf 'last=%s\n' "$last" >> mutation-full-result.txt
+  artifacts:
+    when: always
+    expire_in: 2 weeks
+    paths:
+      - mutation-full-result.txt
+      - mutation-full.log
+  rules:
+    # ブランチを絞らないのは、main 以外で流すときも schedule で作るため（上のコメント）。
+    # 夜の定期実行が main だけになるのは、スケジュールの登録で決まる。
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUTATION_JOB == "full"'
+
+# setup_test_mutation_full の結果を Slack に出す。成功も出す（来ないことに人は気づけない）。
+# 全件実行のジョブの中で通知しないのは、ジョブの timeout で切られると after_script も走らず、
+# 何も来ないため。別のジョブにして when: always で走らせ、結果のファイルが無ければ失敗として出す。
+# 本文は scripts/tests/mutation-full-report.sh が作る（spec で確かめる）。
+# それでも通知が来ない経路は残る: 全件実行のジョブを取り消した（needs の上流が canceled だと、
+# when: always でもこのジョブは skipped になる。マージ前の確認、パイプラインで確認）、
+# パイプラインごと取り消された（このジョブも取り消される）、
+# スケジュールが無効・所有者が無効でパイプラインが作られない、aws-test が無く pending のまま
+# stuck で落ちるまで待つ。成功の夜も通知するので、平日の朝に通知が無いこと自体が「走っていない」の合図になる。
+# そのときはパイプラインの画面（Schedules の最後の実行）で原因を見る。
+notify:mutation-full:
+  stage: ops
+  tags: *tags_shared
+  image: alpine:3.23.3
+  timeout: 5m
+  needs:
+    - job: setup_test_mutation_full
+      artifacts: true
+  script:
+    - apk add --no-cache bash curl jq >/dev/null
+    - MESSAGE="$(bash scripts/tests/mutation-full-report.sh message mutation-full-result.txt "変異テストの全件実行（${CI_COMMIT_REF_NAME}）" "${CI_PIPELINE_URL}")"
+    - printf '%s\n' "$MESSAGE"
+    # 宛先が無いのに緑で終わると、通知が来ない日と区別できない。落として気づかせる。
+    - |
+      if [ -z "${SLACK_WEBHOOK_MONITORING:-}" ]; then
+        echo "ERROR: SLACK_WEBHOOK_MONITORING が空で通知できません。未設定か、Protected のため保護されていないブランチには渡りません（Settings > CI/CD > Variables）。本文は上のログの行で確かめてください。" >&2
+        exit 1
+      fi
+      # 上限を付けないと、Slack が応答しないときにジョブの timeout（5 分）で切れ、ERROR も残らない。
+      curl -sSf --max-time 60 -X POST "${SLACK_WEBHOOK_MONITORING}" \
+        -H 'Content-Type: application/json' \
+        -d "$(jq -n --arg text "${MESSAGE}" '{text: $text}')"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $MUTATION_JOB == "full"'
+      when: always
+
+# Runner の startup-script は terraform のテンプレートだが、中身はシェルなので
+# setup_test_spec と同じやり方（spec + mutation）で検査する。ただし %{ for } の展開と
+# 呼び出し側のガードはレンダリングしないと見えず、alpine には terraform が無いため
+# 静かに skip されてしまう。terraform 入りのイメージで別ジョブとして回し、
+# REQUIRE_TERRAFORM=1 で「terraform が無いなら skip ではなく失敗」にする。
+# バージョンは terraform/environments/gcp/test/infra/versions.tf の required_version に揃えること。
+runner_template_spec:
+  stage: test
+  tags: *tags_shared
+  image:
+    name: hashicorp/terraform:1.14.8@sha256:42ecfb253183ec823646dd7859c5652039669409b44daa72abf57112e622849a
+    entrypoint: [""]
+  variables:
+    REQUIRE_TERRAFORM: "1"
+  before_script:
+    - apk add --no-cache bash python3 >/dev/null
+  script:
+    - bash scripts/tests/gcp-runner-startup-script.spec.sh
+    # テストは「通るように書く」ことができてしまうため、ガードを 1 つずつ壊して
+    # テストが FAIL になることまで確かめる。見逃しがあればここで落ちる。
+    - bash scripts/tests/gcp-runner-startup-script.mutation.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &runner_template_spec_changes
+        # 検査対象そのもの
+        - terraform/modules/gcp/gitlab-runner/**/*
+        - scripts/tests/gcp-runner-startup-script.spec.sh
+        - scripts/tests/gcp-runner-startup-script.mutation.sh
+        # ジョブ定義を変えたときも回して、ジョブ自体が動くことを確かめる
+        - .gitlab-ci.yml
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+      changes: *runner_template_spec_changes
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *runner_template_spec_changes
+
+# schema:load:gcp が gcp/staging の rules と、staging で止まる分岐を持っているかの静的検査。
+# GCP_ENVIRONMENT の既定は test で、staging 向けの行は通常は実行されないため、壊れても気づけない。
+schema_load_gcp_lint:
+  stage: test
+  tags: *tags_shared
+  script:
+    - sh scripts/check-schema-load-gcp.sh
+    - sh scripts/tests/check-schema-load-gcp.mutation.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - scripts/check-schema-load-gcp.sh
+        - scripts/tests/check-schema-load-gcp.mutation.sh
+        - .gitlab-ci.yml
+    - *rule_push_non_main
+    - *rule_push_main
+
+# ============================================================
+# 第三者コンテナイメージのミラー・脆弱性スキャン
+#
+# 背景: keycloak-config-cli（master-realm 管理者権限で動く）が Docker Hub の
+# digest 固定イメージに実行時依存していることが code review で指摘された。
+# digest pin だけでは Docker Hub への実行時依存と、CVE の継続監視ができない。
+#
+# 対応: 対象イメージを GitLab Container Registry にミラーし、Container Scanning で
+# 継続的に CVE を監視する。対象は現状 keycloak-config-cli の1つのみ（他イメージへの
+# 適用可否は別issueで判断）。イメージを追加する場合は下記2ジョブの matrix に
+# 1エントリずつ追加するだけでよい（DEST_IMAGE の anchor を container_scanning 側で
+# alias すれば、2箇所に同じ文字列を手書きして食い違う事故を防げる）。
+#
+# 手動実行・週次スケジュールともに main ブランチ + staging 環境限定にしている。
+# 理由: 他の書き込み系 manual ジョブ（terraform_aws_infra_apply・env:start/stop・
+# velero:restore-* 等）と同様、非 main ブランチから CI_JOB_TOKEN で Container Registry に
+# push できてしまう経路を塞ぐため。ENVIRONMENT=staging を明示するのは、default.tags の
+# $ENVIRONMENT で使う Runner が決まるため、実行先を staging Runner に固定するため。
+#
+# GitLab Schedules 設定（週次スキャン）:
+#   Cron: 0 17 * * 6（UTC = 日曜02:00 JST。土曜17:00 UTC + 9h = 日曜02:00 JST）
+#   Variables: CONTAINER_SCAN_JOB=mirrored-images, ENVIRONMENT=staging
+#   Branch: main
+#
+# ⚠️ スケジュール有効化前に必ず mirror:images を1回手動実行しておくこと。
+#   mirror:images はスケジュールでは発火しない（手動のみ）ため、ミラー未実施のまま
+#   スケジュールが先に走ると container_scanning が pull 対象を見つけられず失敗する
+#   （その場合 notify:container-scan-results が「レポート未生成」として検知・通知する）。
+# ============================================================
+
+# terraform/global/<cloud> は環境別ディレクトリ（TF_ROOT / AZURE_TF_ROOT / GCP_TF_ROOT）に
+# 含まれず、他のどの terraform_*_validate / plan ジョブにも chdir されない（レビュー指摘）。
+# validate は backend アクセスもクラウド認証も不要なため、この層はこのジョブだけで検査する。
+#
+# 対象をクラウド名で列挙せず ${GLOBAL_TF_DIR} 直下を走査するのは、クラウドを 1 つ足したときに
+# ジョブ側への追記漏れでその層が素通りする経路を作らないため。走査結果 0 件と、
+# .tf を 1 つも持たないディレクトリはどちらも ERROR で落とす。対象の集め方が壊れた状態を
+# 「検査対象が無い＝合格」にしないため。
+#
+# この層は WIF プール・CI SA・人間向け IAM を持ち、CI から apply しない（CI が自分の権限を
+# 書き換えられるため）。足すのは validate だけで plan / apply ジョブは持たない。
+terraform_global_validate:
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  variables:
+    # 走査するディレクトリ。下の rules.changes と対で更新すること
+    # （changes 側は GitLab がジョブ変数を展開しないためリテラルで書く）。
+    GLOBAL_TF_DIR: "terraform/global"
+  script:
+    - |
+      set -eu
+      FOUND=0
+      FAILED=""
+      # Terraform は .tf と .tf.json の両方を設定として読むため、ガードも両方を数える。
+      # ls に glob 2 つを渡すと片方が未マッチの時点で非 0 になるので find を使う。
+      # root module は必ずクラウド別ディレクトリに置く。直下に置かれた設定ファイルはこの
+      # ループの対象外になり黙って検査されないため、置かれていること自体を ERROR にする。
+      STRAY="$(find "${GLOBAL_TF_DIR}" -maxdepth 1 -type f \( -name '*.tf' -o -name '*.tf.json' \))"
+      if [ -n "${STRAY}" ]; then
+        echo "ERROR: ${GLOBAL_TF_DIR}/ 直下に設定ファイルがある。root module はクラウド別のディレクトリに置くこと:" >&2
+        echo "${STRAY}" >&2
+        exit 1
+      fi
+      for ROOT in "${GLOBAL_TF_DIR}"/*/; do
+        ROOT="${ROOT%/}"
+        [ -d "${ROOT}" ] || continue
+        FOUND=$((FOUND + 1))
+        if [ -z "$(find "${ROOT}" -maxdepth 1 -type f \( -name '*.tf' -o -name '*.tf.json' \))" ]; then
+          echo "ERROR: ${ROOT} に設定ファイルが 1 つも無い。ディレクトリを削除するか、検査できる形にすること。" >&2
+          FAILED="${FAILED} ${ROOT}"
+          continue
+        fi
+        # この走査は 1 階層しか見ない。クラウドディレクトリの下に置かれた root は黙って
+        # 検査されないため、置かれていること自体を ERROR にする。この層を環境別に割る
+        # ときは走査ごと作り直す。
+        NESTED="$(find "${ROOT}" -mindepth 2 -type f \( -name '*.tf' -o -name '*.tf.json' \) ! -path '*/.terraform/*')"
+        if [ -n "${NESTED}" ]; then
+          echo "ERROR: ${ROOT} の下に、この走査では検査されない設定ファイルがある:" >&2
+          echo "${NESTED}" >&2
+          FAILED="${FAILED} ${ROOT}(nested)"
+          continue
+        fi
+        echo "=== terraform validate: ${ROOT} ==="
+        # 1 つ落ちても残りを検査する。落ちたルートをまとめて最後に出す。
+        # -lockfile=readonly が無いと、lock file を持たない root で init が lock を
+        # その場で生成して exit 0 になり、lock の欠落自体が検出できない。
+        if ! terraform -chdir="${ROOT}" init -backend=false -input=false -lockfile=readonly; then
+          FAILED="${FAILED} ${ROOT}(init)"
+        elif ! terraform -chdir="${ROOT}" validate; then
+          FAILED="${FAILED} ${ROOT}(validate)"
+        fi
+      done
+      if [ "${FOUND}" -eq 0 ]; then
+        echo "ERROR: ${GLOBAL_TF_DIR}/ 直下にディレクトリが 1 つも無い。パスが変わった可能性がある。" >&2
+        exit 1
+      fi
+      if [ -n "${FAILED}" ]; then
+        echo "ERROR: 失敗したルート:${FAILED}" >&2
+        exit 1
+      fi
+      echo "OK: ${FOUND} ルートを検査した"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/global/**/*
+        - .gitlab-ci.yml
+    - *rule_push_non_main
+    - *rule_push_main
+    # クラウド横断のジョブなので web パイプラインでは CLOUD で絞らない。
+    - *rule_web
+
+# tflint / trivy が検査する root module の集合を作り、その集合が壊れていることを検出する。
+# 両ジョブから !reference で読み込む。
+#
+# 対象を変数で列挙せず走査するのは、環境・クラウド・レイヤを 1 つ足したときに
+# ジョブ側への追記漏れでその層が素通りする経路を作らないため。
+# 実際、列挙していた頃は environments/aws/test/{infra,kubernetes} が
+# TF_ROOT="...${ENVIRONMENT}..."（当時の既定 staging）の裏に隠れて一度も検査されていなかった。
+# 静的検査はパイプラインがどの環境に向いていても同じコードを見るべきなので、
+# tflint / trivy は ENVIRONMENT に依存しない。
+#
+# terraform_global_validate と同種のガードをここにも持たせるのは、あちらの rules.changes が
+# terraform/global/**/* だけなのに対し、tflint / trivy は terraform/modules/**/* や
+# terraform/environments/**/* でも起動するため。それらの MR では terraform_global_validate は
+# 走らず、「あちらが構造を見ているはず」という前提が成立しない。
+# ただし検査する木が違うので、あちらの STRAY / NESTED（global/<cloud> の 1 階層固定を前提に
+# 書かれた 2 つの検査）はそのままでは使えない。ここでは「収集した root のどれにも属さない
+# 設定ファイル」を木ごとに 1 つの検査でまとめて弾く。想定より浅い位置に生えた root も
+# 深い位置に生えた root も直下に置かれた設定ファイルも、すべて同じ穴として落ちる。
+#
+# 落とす条件は 4 つ。
+#   1. 木の中にディレクトリが 1 つも無い（パスが変わった）
+#   2. root に .tf / .tf.json が 1 つも無い
+#   3. root に .tflint.hcl が無い（tflint が既定ルールで走り、preset の明示が効かない）
+#   4. 収集した root のどれにも属さない .tf / .tf.json が木の中にある（＝検査されない root）
+#
+# 1 は木ごとに即 ERROR。走査そのものが成立していないので先に進めても意味がない。
+# 2〜4 は 1 件目で止めず全部集めてから落とす。root をまとめて追加する MR で
+# 1 パイプラインにつき 1 件しか分からないと往復が増えるため
+# （terraform_global_validate が FAILED に貯めるのと同じ形）。
+.tf_roots_collect:
+  script:
+    - |
+      set -eu
+      : > "${TF_ROOTS_FILE}"
+      # glob に当たったディレクトリ全部。孤児判定はこちらと突き合わせる。
+      # TF_ROOTS_FILE（＝検査する root）と分けるのは、.tflint.hcl 欠落などで
+      # 弾いた root の .tf まで「孤児」として二重に報告しないため。
+      : > "${TF_ROOTS_FILE}.seen"
+      TOTAL=0
+      FAILED=""
+
+      # 木ごとに数える。両方をまとめて 1 つのカウンタで数えると、片方の木が丸ごと
+      # 消えても「もう片方が見つかった＝対象はある」で通ってしまう。
+      # $2 に渡す glob は呼び出し側でクォートし、ここで展開する。
+      collect_tree() {
+        TREE_DIR="$1"
+        TREE_GLOB="$2"
+        TREE_LABEL="$3"
+        SEEN=0
+        FOUND=0
+        for ROOT in $TREE_GLOB; do
+          ROOT="${ROOT%/}"
+          # POSIX sh の glob は未マッチ時にパターン文字列をそのまま返すため、
+          # ディレクトリが消えるとここに来る。SEEN が増えないので下で落ちる。
+          [ -d "${ROOT}" ] || continue
+          SEEN=$((SEEN + 1))
+          echo "${ROOT}" >> "${TF_ROOTS_FILE}.seen"
+          # Terraform は .tf と .tf.json の両方を設定として読むため、ガードも両方を数える。
+          if [ -z "$(find "${ROOT}" -maxdepth 1 -type f \( -name '*.tf' -o -name '*.tf.json' \))" ]; then
+            echo "ERROR: ${ROOT} に設定ファイルが 1 つも無い。ディレクトリを削除するか、検査できる形にすること。" >&2
+            FAILED="${FAILED} ${ROOT}(no-tf)"
+            continue
+          fi
+          # .tflint.hcl が無いルートは tflint が既定ルールで走ってしまい、このリポジトリの
+          # ルール選択（preset = "all" の明示・terraform_unused_required_providers の無効化）
+          # が効かない。「検査されているが中身が違う」を黙って許さないため、存在自体を必須にする。
+          if [ ! -f "${ROOT}/.tflint.hcl" ]; then
+            echo "ERROR: ${ROOT}/.tflint.hcl が無い。既存ルートからコピーし、preset とクラウド別 plugin を合わせること。" >&2
+            FAILED="${FAILED} ${ROOT}(no-tflint-hcl)"
+            continue
+          fi
+          # 存在するだけでは足りない。preset 行が消えると tflint は既定（plugin "terraform"
+          # ブロックの有無で all / recommended が変わる）に戻り、terraform_standard_module_structure
+          # など 6 ルールが黙って外れてパイプラインは緑のままになる。ファイルの存在が
+          # 「このリポジトリのルール選択が効いている」証拠にならないので、中身まで見る。
+          # 両ジョブのイメージに HCL パーサが無いため、ブロック内の preset 行として検査する。
+          if ! awk '
+                # 波括弧はブラケット式に入れる。busybox awk は裸の { を interval 式と解釈して
+                # bad regex になる（awk が非 0 で終わるので全 root が no-preset に見える）。
+                /^[[:space:]]*plugin[[:space:]]+"terraform"[[:space:]]*[{]/ { inblk = 1; next }
+                inblk && /^[}]/ { inblk = 0 }
+                inblk && /^[[:space:]]*preset[[:space:]]*=[[:space:]]*"all"[[:space:]]*$/ { ok = 1 }
+                END { if (!ok) { exit 1 } }
+              ' "${ROOT}/.tflint.hcl"; then
+            echo "ERROR: ${ROOT}/.tflint.hcl の plugin \"terraform\" ブロックに preset = \"all\" が無い。既定に戻ると 6 ルールが黙って外れる。" >&2
+            FAILED="${FAILED} ${ROOT}(no-preset)"
+            continue
+          fi
+          FOUND=$((FOUND + 1))
+          echo "${ROOT}" >> "${TF_ROOTS_FILE}"
+        done
+        if [ "${SEEN}" -eq 0 ]; then
+          echo "ERROR: ${TREE_LABEL} にディレクトリが 1 つも無い。パスが変わった可能性がある。" >&2
+          # 下の rm -f に到達しない唯一の経路なので、ここで作業ファイルを消す
+          # （手元実行で未追跡ファイルとして残るのを防ぐ）。
+          rm -f "${TF_ROOTS_FILE}.seen" "${TF_ROOTS_FILE}.orphans"
+          exit 1
+        fi
+        # 走査は深さを固定しているため、想定とずれた位置に root が生えても glob に当たらない。
+        # 他の root が見つかる限り上の 0 件ガードも作動しないので、「検査されない root が
+        # 黙って増える」経路はここでしか塞げない。.terraform 配下は成果物なので除く。
+        find "${TREE_DIR}" -type f \( -name '*.tf' -o -name '*.tf.json' \) ! -path '*/.terraform/*' \
+          | while IFS= read -r TF_FILE; do
+              grep -qxF "$(dirname "${TF_FILE}")" "${TF_ROOTS_FILE}.seen" || echo "${TF_FILE}"
+            done > "${TF_ROOTS_FILE}.orphans"
+        if [ -s "${TF_ROOTS_FILE}.orphans" ]; then
+          echo "ERROR: ${TREE_LABEL} の走査に当たらない設定ファイルがある（この経路では検査されない）:" >&2
+          cat "${TF_ROOTS_FILE}.orphans" >&2
+          FAILED="${FAILED} ${TREE_LABEL}(orphan)"
+        fi
+        TOTAL=$((TOTAL + FOUND))
+      }
+
+      collect_tree "${TF_ENVIRONMENTS_DIR}" "${TF_ENVIRONMENTS_DIR}/*/*/*/" "${TF_ENVIRONMENTS_DIR}/<cloud>/<env>/<layer>"
+      collect_tree "${GLOBAL_TF_DIR}" "${GLOBAL_TF_DIR}/*/" "${GLOBAL_TF_DIR}/<cloud>"
+      rm -f "${TF_ROOTS_FILE}.seen" "${TF_ROOTS_FILE}.orphans"
+      if [ -n "${FAILED}" ]; then
+        echo "ERROR: 検査対象の集合が壊れている:${FAILED}" >&2
+        exit 1
+      fi
+      echo "OK: 静的検査の対象 ${TOTAL} ルート"
+      cat "${TF_ROOTS_FILE}"
+
+tflint:
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  image:
+    name: ghcr.io/terraform-linters/tflint:v0.55.0
+    entrypoint: [""]
+  variables:
+    TFLINT_PLUGIN_DIR: "$CI_PROJECT_DIR/.tflint.d/plugins"
+    # 走査先。下の rules.changes と対で更新すること
+    # （changes 側は GitLab がジョブ変数を展開しないためリテラルで書く）。
+    TF_ENVIRONMENTS_DIR: "terraform/environments"
+    GLOBAL_TF_DIR: "terraform/global"
+    # .tf_roots_collect が走査結果を書き、後続ブロックが読むファイル。
+    # 参照する側がこれを定義し忘れたら set -u で落ちる（黙って素通りしない）。
+    # $CI_PROJECT_DIR 配下に置くのは、落ちたときに「何を検査対象にしたのか」を
+    # artifact で持ち帰れるようにするため（/tmp は artifact に含められない）。
+    TF_ROOTS_FILE: "$CI_PROJECT_DIR/.tf-roots.txt"
+  cache:
+    paths:
+      - .tflint.d/plugins
+  # 落ちたときに「実際に何を検査対象にしたか」を残す。0 件・孤児で落ちた場合の切り分け用。
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .tf-roots.txt
+  script:
+    # 検査対象は変数で列挙せず .tf_roots_collect が走査して決める（理由はそちらのコメント）。
+    - !reference [.tf_roots_collect, script]
+    # 指摘があった root は貯めて最後に落とす。1 件目で止めると root をまとめて追加・変更する
+    # MR で 1 パイプラインにつき 1 root しか分からず、往復が増える（.tf_roots_collect の
+    # ガードと同じ形）。--init の失敗だけは検査以前の失敗なので set -e でそのまま止める。
+    # < /dev/null は while-read のループ内コマンドが stdin から root リストを食う事故の予防
+    # （現行の tflint は stdin を読まないが、将来コマンドを足したときに無言で走査が短絡する）。
+    - |
+      set -eu
+      FAILED=""
+      CHECKED=0
+      while read -r ROOT; do
+        tflint --chdir="${ROOT}" --init < /dev/null
+        tflint --chdir="${ROOT}" < /dev/null || FAILED="${FAILED} ${ROOT}"
+        CHECKED=$((CHECKED + 1))
+      done < "${TF_ROOTS_FILE}"
+      # 「1 件目で止める」をやめた副作用で、リストが空だとループが 0 周して緑になる。
+      # 検査した件数そのものを門にして「対象 0 件＝合格」を作らない。
+      if [ "${CHECKED}" -eq 0 ]; then
+        echo "ERROR: tflint を実行した root が 0 件。${TF_ROOTS_FILE} が空か読めていない。" >&2
+        exit 1
+      fi
+      if [ -n "${FAILED}" ]; then
+        echo "ERROR: tflint の指摘がある root:${FAILED}" >&2
+        exit 1
+      fi
+      echo "OK: tflint 完了 ${CHECKED} ルート"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/**/*
+        - terraform/global/**/*
+        - terraform/modules/**/*
+        - .gitlab-ci.yml
+        # terraform/charts/**/* は入れない。両ジョブが見るのは .tf_roots_collect が集めた
+        # Terraform root だけで、charts 配下の Helm values（yaml）はどちらも解析しない。
+        # 起動だけして何も検査しないと「charts を変えたらジョブが緑になった」が
+        # charts を検査した証拠に見えてしまう。charts を静的検査の対象にするかは別途決める。
+    - *rule_push_non_main
+    - *rule_push_main
+    - *rule_web
+
+# terraform/modules/**/ の tftest（terraform test）を回す。tftest を回すのはこのジョブだけ。
+# 対象は列挙せず走査で決める（追記漏れで素通りしない。0 件・孤児・失敗の集約は
+# scripts/check-terraform-module-tests.sh）。各テストが何を固定するかは tftest の冒頭に書く。
+# mock provider でクラスタにもクラウドにも接続しないので、資格情報も環境タグも要らず tags_shared で回る。
+#
+# provider は lock file が無く、versions.tf の制約の範囲で毎回最新を引く。root は helm 2.17.0 /
+# kubernetes 2.36.0 / aws 5.94.1 に固定なので、tftest を持つモジュールは < 3.0.0 / < 6.0.0 で縛る
+# （検査は上限の有無だけ。root を上げる MR はモジュールの上限も上げる）。引いた版は terraform version がログに残す。
+#
+# rules:changes に charts / policies を入れるのは、モジュールが ../../../charts と ../../../policies を読むため。
+terraform_module_test:
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  variables:
+    TF_INPUT: "false"
+    TF_IN_AUTOMATION: "true"
+  # TF_PLUGIN_CACHE_DIR は付けない（実走で共有キャッシュが効かず、毎モジュールで取り直していた）。
+  script:
+    - sh scripts/check-terraform-module-tests.sh terraform/modules
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/modules/**/*
+        - terraform/charts/**/*
+        - terraform/policies/**/*
+        - scripts/check-terraform-module-tests.sh
+        - .gitlab-ci.yml
+    - *rule_push_non_main
+    - *rule_push_main
+    - *rule_web
+
+trivy:
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  image:
+    name: aquasec/trivy:0.63.0
+    entrypoint: [""]
+  variables:
+    # 走査先。下の rules.changes と対で更新すること
+    # （changes 側は GitLab がジョブ変数を展開しないためリテラルで書く）。
+    TF_ENVIRONMENTS_DIR: "terraform/environments"
+    GLOBAL_TF_DIR: "terraform/global"
+    # .tf_roots_collect が走査結果を書き、後続ブロックが読むファイル。
+    # 参照する側がこれを定義し忘れたら set -u で落ちる（黙って素通りしない）。
+    # $CI_PROJECT_DIR 配下に置くのは、落ちたときに「何を検査対象にしたのか」を
+    # artifact で持ち帰れるようにするため（/tmp は artifact に含められない）。
+    TF_ROOTS_FILE: "$CI_PROJECT_DIR/.tf-roots.txt"
+  # 落ちたときに「実際に何を検査対象にしたか」を残す。0 件・孤児で落ちた場合の切り分け用。
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .tf-roots.txt
+  script:
+    # 検査対象は変数で列挙せず .tf_roots_collect が走査して決める（理由はそちらのコメント）。
+    - !reference [.tf_roots_collect, script]
+    # --exit-code 1 で CRITICAL/HIGH を検出した場合にジョブを失敗させる。
+    # trivy の --ignorefile 既定値は CWD 相対（= $CI_PROJECT_DIR）の ".trivyignore" で、
+    # スキャン対象ディレクトリ内のファイルは自動では読まれない。各行に明示すること。
+    #
+    # 受容済みリスクは各ルートの .trivyignore.yaml に登録する。ID だけを並べる旧
+    # .trivyignore 形式は「その ID をそのルートのスキャン全体で無効化する」意味になり、
+    # 後から同じ ID に当たるリソースが増えても黙って受容される。YAML 形式は
+    # paths（対象ファイル）と expired_at（再評価期限）を持てるので、そちらに揃える。
+    # trivy の YAML ignorefile は experimental で自動検出されないため、--ignorefile での
+    # 明示が必須（このジョブは元から明示しているので追加の配線は要らない）。
+    # 旧形式が残っていたら ERROR で落とす。片方だけ移行して形式が割れた状態を作らないため。
+    #
+    # .trivyignore.yaml が存在するときのみ --ignorefile を付与する。存在しないパスを渡すと
+    # trivy が FATAL で即死するため、受容すべき指摘が無いルートにファイルを置かなくてよい。
+    #
+    # 旧形式のファイル名を弾くだけでは足りない。trivy の paths は仕様上省略可で、省略すると
+    # その ID を root 全体で受容する（v0.63.0 実測: paths キーを消すと rc=0 のまま指摘が
+    # 戻らない）。つまり YAML 形式のまま意味だけ旧形式に戻る経路があり、ファイル名しか
+    # 見ないガードでは検出できない。paths を持たないエントリを ERROR にしてそこを塞ぐ。
+    - |
+      set -eu
+      FAILED=""
+      # root を 1 つずつ見るループでは、リポジトリ直下に置かれた既定 ignorefile を捕まえられない。
+      # --ignorefile を付けない root（＝ .trivyignore.yaml が無い root）では CWD の .trivyignore が
+      # 黙って効くため、直下に 1 つ置くだけで複数 root の指摘が同時に消える
+      # （v0.63.0 実測: 違反 .tf を置いた root の指摘が消えて rc=0 になる）。受容は root ごとに
+      # 閉じる方針なので直下に置くことを禁止する。.trivyignore.yaml は自動検出されないため対象外
+      # （実測: 直下に置いても指摘は戻る）。
+      if [ -f ".trivyignore" ]; then
+        echo "ERROR: リポジトリ直下の .trivyignore は全 root の既定 ignorefile として黙って効く。受容は root ごとの .trivyignore.yaml に書くこと。" >&2
+        FAILED="${FAILED} <repo-root>(default-ignorefile)"
+      fi
+      while read -r ROOT; do
+        if [ -f "${ROOT}/.trivyignore" ]; then
+          echo "ERROR: ${ROOT}/.trivyignore は旧形式。.trivyignore.yaml へ移すこと（paths / expired_at を持たせる）。" >&2
+          FAILED="${FAILED} ${ROOT}(legacy-format)"
+        fi
+        [ -f "${ROOT}/.trivyignore.yaml" ] || continue
+        # エントリを 1 件も読めなかったときも落とす。「抽出できなかった＝合格」にすると、
+        # 書式が変わった瞬間にこのガード自体が何も見ないまま緑になる。受容すべき指摘が
+        # 無い root にはファイルを置かない運用なので、0 件のファイル自体が異常。
+        if ! awk -v root="${ROOT}" '
+              /^[[:space:]]*-[[:space:]]+id:/ {
+                if (id != "" && np == 0) { bad = bad " " id }
+                id = $3; np = 0; inpaths = 0; entries += 1; next
+              }
+              /^[[:space:]]*paths:[[:space:]]*$/ { inpaths = 1; next }
+              /^[[:space:]]*[A-Za-z_]+:/ { inpaths = 0 }
+              inpaths && /^[[:space:]]*-[[:space:]]/ { np += 1 }
+              END {
+                if (id != "" && np == 0) { bad = bad " " id }
+                if (entries == 0) {
+                  printf "ERROR: %s/.trivyignore.yaml から受容エントリを 1 件も読めない。書式が変わったか、置く必要の無いファイルが残っている。\n", root > "/dev/stderr"
+                  exit 1
+                }
+                if (bad != "") {
+                  printf "ERROR: %s/.trivyignore.yaml に paths の無いエントリがある。trivy は root 全体の受容として扱うため旧形式と同じ意味になる:%s\n", root, bad > "/dev/stderr"
+                  exit 1
+                }
+              }
+            ' "${ROOT}/.trivyignore.yaml"; then
+          FAILED="${FAILED} ${ROOT}(no-paths)"
+        fi
+      done < "${TF_ROOTS_FILE}"
+      if [ -n "${FAILED}" ]; then
+        echo "ERROR: 受容ファイル（.trivyignore / .trivyignore.yaml）の置き方・形式が壊れている:${FAILED}" >&2
+        exit 1
+      fi
+    # 上の旧形式検出と同じく、指摘があった root は貯めて最後に落とす（1 件目で止めない）。
+    # < /dev/null は while-read のループ内コマンドが stdin から root リストを食う事故の予防。
+    - |
+      set -eu
+      FAILED=""
+      CHECKED=0
+      while read -r ROOT; do
+        IGNORE_ARG=""
+        if [ -f "${ROOT}/.trivyignore.yaml" ]; then
+          IGNORE_ARG="--ignorefile ${ROOT}/.trivyignore.yaml"
+        fi
+        echo "=== trivy config: ${ROOT} ==="
+        trivy config --exit-code 1 --severity CRITICAL,HIGH ${IGNORE_ARG} "${ROOT}" < /dev/null || FAILED="${FAILED} ${ROOT}"
+        CHECKED=$((CHECKED + 1))
+      done < "${TF_ROOTS_FILE}"
+      # tflint 側と同じ理由。リストが空だとループが 0 周して緑になる経路を塞ぐ。
+      if [ "${CHECKED}" -eq 0 ]; then
+        echo "ERROR: trivy を実行した root が 0 件。${TF_ROOTS_FILE} が空か読めていない。" >&2
+        exit 1
+      fi
+      if [ -n "${FAILED}" ]; then
+        echo "ERROR: trivy の指摘がある root:${FAILED}" >&2
+        exit 1
+      fi
+      echo "OK: trivy 完了 ${CHECKED} ルート"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/**/*
+        - terraform/global/**/*
+        - terraform/modules/**/*
+        - .gitlab-ci.yml
+        # terraform/charts/**/* は入れない。両ジョブが見るのは .tf_roots_collect が集めた
+        # Terraform root だけで、charts 配下の Helm values（yaml）はどちらも解析しない。
+        # 起動だけして何も検査しないと「charts を変えたらジョブが緑になった」が
+        # charts を検査した証拠に見えてしまう。charts を静的検査の対象にするかは別途決める。
+    - *rule_push_non_main
+    - *rule_push_main
+    - *rule_web
+
+terraform_gcp_infra_validate:
+  extends: .gcp_terraform_base
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  # validate は backend も GCP 認証も不要なため、base の ADC 生成を打ち消す。
+  # これにより MR 用 WIF Provider が未整備でも自動実行でき、GCP infra の HCL が
+  # 一度も parse されないままマージされる状態を防ぐ（terraform_gcp_k8s_validate と同じ構成）。
+  # -lockfile=readonly は lock file の欠落を検出するため（terraform_global_validate と同じ）。
+  before_script: []
+  script:
+    - terraform -chdir="${GCP_TF_ROOT}" init -backend=false -input=false -lockfile=readonly
+    - terraform -chdir="${GCP_TF_ROOT}" validate
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/gcp/**/*
+        - terraform/modules/gcp/**/*
+        - terraform/modules/kubernetes/**/*
+        - terraform/modules/vault/**/*
+        - .gitlab-ci.yml
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+
+# terraform_gcp_infra_plan の main（push と web）の rules: が !reference で取る変数の組。参照専用で、ジョブではない。
+# main 限定の plan(refresh) SA に替え、Slack のトークンを読む（その SA はトークンの Secret 1 本だけ読める）。
+.gcp_infra_plan_main:
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_PLAN_REFRESH_SERVICE_ACCOUNT}"
+    TF_VAR_audit_log_alerts_read_token: "true"
+
+# infra plan は infra validate の成功後のみ実行する。validate が落ちている状態で
+# 長い plan の失敗を待たない（AWS terraform_aws_infra_plan と同じ構成）。
+# MR で自動実行・allow_failure なし（要件）。GCP は bootstrap 完了済みで
+# Azure が allow_failure を付けている理由（bootstrap 未完）が当てはまらない。
+#
+# plan ジョブの成功は「差分が無いこと」を意味しない（terraform plan は差分の有無に関わらず
+# exit 0）。差分は人が読む。-detailed-exitcode を門にしないのは k8s 層に意図した差分が
+# 常に出るため（判定基準は下の terraform_gcp_k8s_plan_refresh のコメント）。
+# この層は MR でも refresh する。plan 用 SA は Secret の値を読めない（roles/viewer は secretmanager.versions.access を
+# 持たず、db_master の refresh が読むのは版のメタデータだけ）。Slack のトークンの読み取りは下の
+# TF_VAR_audit_log_alerts_read_token=false で止めている（audit-log-alerts.tf）。
+# main（push と web）だけは rules: の variables: で SA を main 限定の plan(refresh) SA に替え、トークンを読む
+# （その SA にはトークンの Secret 1 本だけの読み取りを infra 層で与えてある）。apply は保存した plan を使わず
+# plan し直すので、main の plan でも読まないと、読み取りの失敗（版が無い・権限が無い）が apply で初めて出る。
+# 既定（job の variables:）を MR の形にしてあるのは、rules: の上書きが失われたときに読める側ではなく
+# 読まない側へ倒すため（.gcp_terraform_base の GCP_SERVICE_ACCOUNT と同じ考え方）。
+# -lock-timeout: plan も state lock を取り、既定 0s は待たずに即失敗する。他の MR の plan や
+# ローカル apply と重なるだけで内容と無関係な赤が出て緑＝安全を壊す。
+terraform_gcp_infra_plan:
+  extends: .gcp_terraform_infra_base
+  stage: plan
+  needs: ["terraform_gcp_infra_validate"]
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かない。
+  # action: prepare は deployment を作らない（outdated 判定と記録の対象は apply の 2 本だけ）。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-infra
+    action: prepare
+  variables:
+    # MR の plan（全ブランチから使える plan 用 SA）に Slack のトークンを読ませない（audit-log-alerts.tf）。
+    # main は下の rules: で "true" に上書きする。
+    # root が変数を宣言していない環境でも、未宣言の TF_VAR_* は黙って無視される。
+    TF_VAR_audit_log_alerts_read_token: "false"
+  script:
+    - terraform -chdir="${GCP_TF_ROOT}" plan -lock-timeout=5m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/gcp/**/*
+        - terraform/modules/gcp/**/*
+        - .gitlab-ci.yml
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      # main push は changes を付けない。ローカル apply 由来の差分を push のたびに可視化する
+      # ドリフト検出が本ジョブの主目的のため（§3.1）。
+      # rules:variables はジョブの variables: より優先される。plan(refresh) SA の WIF は main 限定。
+      # main の web と同じ組を 1 か所（下の .gcp_infra_plan_main）で持つ。片方だけ直して食い違わないように。
+      # アンカー（&）は使わない（check-ci-plan-needs.sh が検査のために禁じている）。
+      variables: !reference [.gcp_infra_plan_main, variables]
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+      # main の web は apply が play できるパイプラインなので、main の push と同じ形にする
+      variables: !reference [.gcp_infra_plan_main, variables]
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+
+# terraform apply を走らせるジョブが script の先頭で !reference する。environment: の outdated 判定は、
+# 新しいパイプラインの apply が開始した後にしか効かない。その前は古いパイプラインの apply を押せ、押すと
+# 古いコミットで plan し直して新しい変更を destroy する。このパイプラインのコミットが今の main の先頭で
+# なければ止める（判定と案内は scripts/ci/check-main-head.sh、spec は scripts/tests/check-main-head.spec.sh）。
+# check-ci-plan-needs.sh が、apply ステージのジョブと emr:start（GUARDED_NON_APPLY_JOBS）の script の先頭に
+# この参照があることと、main_head_check の中身が下の1行だけであることを検査する。
+.apply_guard:
+  main_head_check:
+    - sh scripts/ci/check-main-head.sh
+
+# main への push で apply（手動 play）。resource_group で同一 state への同時 apply を直列化する。
+# terraform/global/gcp はここでは触らない（CI から global を apply しない。§3 の意図的な非対称）。
+#
+# needs で infra plan に繋ぐ（ステージ順序に任せない）。needs の無い apply は plan ステージの
+# どれか 1 本が落ちるだけで skipped になり play ボタンが出ない。ドリフト検出用の
+# terraform_gcp_k8s_plan_refresh は「赤で知らせる」ジョブなので、それが落ちている間に
+# 直す手段（apply）が閉じると詰む。
+#
+# rules は plan が存在するパイプラインだけに絞る。$CI_COMMIT_BRANCH == "main" だけだと
+# schedule / trigger / api も一致し、そこには terraform_gcp_infra_plan が無いため
+# needs が未定義になってパイプライン生成そのものが落ちる（絞る前は、plan が 1 本も無い
+# schedule パイプラインで apply が play できる状態だった）。
+terraform_gcp_infra_apply:
+  extends: .gcp_terraform_infra_base
+  stage: apply
+  # environment が無いと「Prevent outdated deployment jobs」が効かず、古いパイプラインの apply が
+  # 新しいコミットの変更を destroy できる（rollback の Retry 許可が OFF である前提）。infra と k8s は別の environment にする。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-infra
+  resource_group: "terraform-gcp-${GCP_ENVIRONMENT}-infra"
+  needs: ["terraform_gcp_infra_plan"]
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_APPLY_SERVICE_ACCOUNT}"
+  script:
+    - !reference [.apply_guard, main_head_check]
+    # read_token=false で apply すると、Slack の通知チャネルの作成時に目印の値が送られて通知が届かなくなる
+    # （write-only なので差分にも出ず、後から直すには版を上げる）。false は MR の plan（と setup の保存しない確認用の plan）だけが渡す。
+    # 見る経路は 3 つ: 環境変数、TF_CLI_ARGS / TF_CLI_ARGS_apply（-var・-var-file で渡せる）、root の tfvars
+    # （環境変数より優先される）。tfvars は値を解析せず、変数を書くこと自体を止める（既定 true のまま使う変数）。
+    # 読めない tfvars は「書かれていない」に丸めず落とす（grep の 2 以上）。terraform.tfvars が無いのも落とす
+    # （GCP_TF_ROOT の取り違えで「何も見ずに合格」にしない）。
+    - |
+      if [ "${TF_VAR_audit_log_alerts_read_token:-true}" != "true" ]; then
+        echo "ERROR: apply で TF_VAR_audit_log_alerts_read_token=${TF_VAR_audit_log_alerts_read_token} は使えません（false は apply に使えない）" >&2
+        exit 1
+      fi
+      case " ${TF_CLI_ARGS:-} ${TF_CLI_ARGS_apply:-} " in
+        *audit_log_alerts_read_token*)
+          echo "ERROR: apply で TF_CLI_ARGS / TF_CLI_ARGS_apply から audit_log_alerts_read_token を渡せません（false は apply に使えない）" >&2
+          exit 1 ;;
+        *-var-file*)
+          # root の外の tfvars は下の tfvars の確認に映らない。CI の apply は -var-file を使わない
+          echo "ERROR: apply で TF_CLI_ARGS / TF_CLI_ARGS_apply から -var-file を渡せません（root の外の tfvars は確認できない）" >&2
+          exit 1 ;;
+      esac
+      if [ ! -r "${GCP_TF_ROOT}/terraform.tfvars" ]; then
+        echo "ERROR: ${GCP_TF_ROOT}/terraform.tfvars を読めません（GCP_TF_ROOT を確認してください）" >&2
+        exit 1
+      fi
+      for f in "${GCP_TF_ROOT}"/*.tfvars "${GCP_TF_ROOT}"/*.tfvars.json; do
+        [ -e "$f" ] || continue
+        rc=0
+        grep -qE '^[[:space:]]*"?audit_log_alerts_read_token"?[[:space:]]*[=:]' "$f" || rc=$?
+        case "$rc" in
+          0) echo "ERROR: ${f} に audit_log_alerts_read_token を書かないでください（既定 true のまま使う。false は MR の plan と setup の確認用 plan だけが環境変数で渡す）" >&2
+             exit 1 ;;
+          1) ;;
+          *) echo "ERROR: ${f} を読めません（grep が ${rc} で終了）" >&2
+             exit 1 ;;
+        esac
+      done
+    - terraform -chdir="${GCP_TF_ROOT}" apply -auto-approve -lock-timeout=10m
+  rules:
+    # CLOUD を絞った web では GCP の plan が 1 本も出ない。誰も plan を読まずに play できる経路を塞ぐ。
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CLOUD != null && $CLOUD != "" && $CLOUD != "gcp"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web")'
+      when: manual
+
+terraform_gcp_k8s_validate:
+  extends: .gcp_terraform_base
+  stage: plan
+  tags: *tags_shared
+  needs: []
+  # validate は backend も GCP 認証も不要なため、base の ADC 生成を打ち消す
+  before_script: []
+  script:
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" init -backend=false -input=false -lockfile=readonly
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" validate
+  rules:
+    # validate は WIF 認証を行使しないため bootstrap 前でも実行可能（when: manual 不要）
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/gcp/**/*
+        - terraform/modules/gcp/**/*
+        - terraform/modules/kubernetes/**/*
+        # contracts/ は3クラウドの kubernetes 層 root が経由する型定義。
+        # GCP 側が経由するようになったのは後からだが、契約の型を変えた MR で GCP の validate が
+        # 走らないと3クラウド間のズレが検出されないため先に入れる。
+        - terraform/modules/contracts/**/*
+        - terraform/modules/vault/**/*
+        - terraform/charts/**/*
+        - terraform/policies/**/*
+        - .gitlab-ci.yml
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != "main"'
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+
+# k8s 層の plan は 2 本に分かれる。分ける理由は権限で、見せる内容ではない。
+# refresh に要る Secret 読み取り RBAC は main 限定の refresh SA にだけ与えてあるため、
+# 全ブランチから impersonate できる plan SA で走る MR 側は -refresh=false にする
+# （terraform/environments/gcp/test/kubernetes/ci-plan-rbac.tf）。
+#
+# どちらも GCP Runner 必須（GKE コントロールプレーンへの到達性。kyverno の
+# kubernetes_manifest が plan 時に GVK をクラスターへ問い合わせるため。§4.6）。
+# MR で自動実行・allow_failure なし。
+# modules/vault は途中から GCP の k8s root が参照するようになったため changes: に入れる
+# （validate 側は元から持っており、plan 側だけが非対称だった）。
+terraform_gcp_k8s_plan:
+  extends: .gcp_terraform_k8s_base
+  stage: plan
+  needs: ["terraform_gcp_k8s_validate"]
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かない。
+  # action: prepare は deployment を作らない（outdated 判定と記録の対象は apply の 2 本だけ）。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-k8s
+    action: prepare
+  script:
+    # ドリフトはこのジョブでは見えない（下の _refresh が担う。§3.1）。
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" plan -refresh=false -lock-timeout=5m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - terraform/environments/gcp/**/*
+        - terraform/modules/gcp/**/*
+        - terraform/modules/kubernetes/**/*
+        - terraform/modules/contracts/**/*
+        - terraform/modules/vault/**/*
+        - terraform/charts/**/*
+        - terraform/policies/**/*
+        - .gitlab-ci.yml
+    # main の web は下の _refresh が拾う。2 本が同時に走らないよう main 以外に限定する。
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH != "main" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+
+# ドリフト検出の本体（§3.1）。changes を付けないのは、コードが変わっていなくても実体は
+# 変わりうるため。GCP_SERVICE_ACCOUNT の上書きが失われると plan SA に落ち、Secret の 403 で
+# 落ちる（権限昇格しない方向）。
+#
+# この層の plan は差分ゼロにならない。次の 3 件は常に出る（どれも意図した挙動）。
+#   - terraform_data.kubeconfig の置換（triggers_replace = timestamp()）
+#   - module.gateway_api_crds.null_resource.gateway_api_crds[0] の置換（always_run = timestamp()）
+#   - module.kubernetes_keycloak_config_cli.kubernetes_job_v1.this[0] の create。直前の apply から
+#     1 時間（ttl_seconds_after_finished）経つと Job が消えるため。1 時間以内なら出ない
+# これ以外が出たらそれが本物の差分。velero_volume_snapshot_class は kubeconfig_path を
+# ignore_changes にしているので、置換が出たら name / driver / deletionPolicy が変わっている。
+terraform_gcp_k8s_plan_refresh:
+  extends: .gcp_terraform_k8s_vault_base
+  stage: plan
+  needs: ["terraform_gcp_k8s_validate"]
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かない。
+  # action: prepare は deployment を作らない（outdated 判定と記録の対象は apply の 2 本だけ）。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-k8s
+    action: prepare
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_PLAN_REFRESH_SERVICE_ACCOUNT}"
+    # refresh が Vault を読むため到達が要る。既定（空）のままだと Vault に触らない。
+    VAULT_LOGIN_MODE: "plan_refresh"
+  script:
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" plan -lock-timeout=5m
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+
+# infra apply の完了後にのみ起動可能にする（optional: true を付けない。AWS terraform_aws_k8s_apply と
+# 同じ形）。k8s 層は data.terraform_remote_state.infra を読むため、古い infra state の上で
+# k8s を apply する事故を構造的に防ぐ（§5.2）。needs の連鎖は
+# infra_plan → infra_apply → k8s_apply。
+#
+# この連鎖に terraform_gcp_k8s_plan_refresh は入らない。入れると「RBAC が無いので refresh plan が
+# 403 → apply が play できない → RBAC が作れない」の循環になる。k8s 層の plan を読んだ上で
+# play する担保は人（apply 後チェックリスト）が持つ。
+#
+# rules は terraform_gcp_infra_apply と同じ理由で plan が存在するパイプラインだけに絞る
+# （絞らないと schedule パイプラインで needs 先の infra_apply が無くなり生成が落ちる）。
+terraform_gcp_k8s_apply:
+  extends: .gcp_terraform_k8s_vault_base
+  stage: apply
+  # 理由は terraform_gcp_infra_apply / terraform_aws_infra_apply と同じ。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-k8s
+  resource_group: "terraform-gcp-${GCP_ENVIRONMENT}-k8s"
+  needs: ["terraform_gcp_infra_apply"]
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_APPLY_SERVICE_ACCOUNT}"
+    VAULT_LOGIN_MODE: "apply"
+  script:
+    - !reference [.apply_guard, main_head_check]
+    - terraform -chdir="${GCP_TF_ROOT_K8S}" apply -auto-approve -lock-timeout=10m
+  rules:
+    # terraform_gcp_infra_apply と同じ理由。
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CLOUD != null && $CLOUD != "" && $CLOUD != "gcp"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web")'
+      when: manual
+
+# GCP 版 ScalarDB スキーマローダ。マニフェスト（schema-loader-configmap.yaml /
+# schema-loader-job.yaml）は AWS と共有し、変わるのは「流し方」だけ。
+# AWS 版との違い:
+#   - DB_TYPE の3分岐が無い（GCP test は Cloud SQL for PostgreSQL 固定。db_type SSM 相当も無い）
+#   - APP_DB_ENDPOINT の取得元が RDS 記述 API ではなく infra state の platform_secrets
+#     （PSC 単独構成のため、Cloud SQL インスタンス自身は VPC 内 IP を持たない。
+#     gcloud sql instances describe には出てこない。terraform/environments/gcp/test/infra
+#     の platform 契約が唯一の出どころ）
+#   - needs: []。エンドポイントは実行時に infra state から読むだけで、apply ジョブの成果物に
+#     依存しない。manual の apply（allow_failure 既定 false）を needs に入れると、スキーマ投入の
+#     ためだけに同じパイプラインで apply を押さないと play できなくなる。前提（k8s apply 済み）は下の
+#     事前チェックで確かめる。
+#
+# ⚠️ 実行順序: terraform_gcp_infra_apply → terraform_gcp_k8s_apply → schema:load:gcp。
+#   k8s apply 前は scalardb namespace も scalardb-secret も無い。Job を作ってから
+#   CreateContainerConfigError で 300 秒待つのではなく、事前チェックで即座に落とす。
+schema:load:gcp:
+  extends: .gcp_kubectl_base
+  stage: schema
+  needs: []
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かず、WIF の audience が空のまま組み立てられて失敗する。
+  # action: access は deployment を作らない。ops 用の名前にして infra / k8s の outdated 判定と混ぜない。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-ops
+    action: access
+  # needs: [] で順序制約を外した代わりに、k8s apply（scalardb-secret を作る側）と
+  # このジョブ自身の多重実行（main push と Run pipeline の同時 play）を直列化する。
+  resource_group: "terraform-gcp-${GCP_ENVIRONMENT}-k8s"
+  variables:
+    # apply SA の WIF は main 限定（terraform/global/gcp/main.tf の ci_apply_wif）。
+    # そのため rules も main のパイプラインに限る。
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_APPLY_SERVICE_ACCOUNT}"
+  before_script:
+    # GCP staging 用の schema-loader は未整備。staging base の Job は RDS 専用（rds-ca-cert を /ca に
+    # マウントし sslmode=verify-ca）で、Cloud SQL には流せない。GCP_ENVIRONMENT=staging にしたとき、
+    # 存在しない gcp/staging の cluster / infra state を見て不明瞭に落ちる前に、before_script の先頭で
+    # 理由付きで止める。
+    - |
+      if [ "${GCP_ENVIRONMENT}" = "staging" ]; then
+        echo "ERROR: gcp/staging 用の schema-loader は未整備です（kubernetes/staging/base/scalardb/schema-loader の Job は RDS 専用で Cloud SQL には流せません）" >&2
+        exit 1
+      fi
+    - !reference [.gcp_kubectl_base, before_script]
+    # terraform は infra state の output を読むだけに使う（apply しない）。
+    - !reference [.gcp_shared, terraform_cli_install]
+    - !reference [.gcp_shared, terraform_init_infra]
+  script:
+    - |
+      if ! kubectl get secret/scalardb-secret -n scalardb -o name; then
+        echo "ERROR: scalardb namespace の scalardb-secret がありません（terraform_gcp_k8s_apply が完了しているか確認してください）" >&2
+        exit 1
+      fi
+    - |
+      APP_DB_ENDPOINT="$(terraform -chdir="${GCP_TF_ROOT}" output -json platform_secrets \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["database_endpoints"]["app-db"])')" || {
+          echo "ERROR: terraform output（${GCP_TF_ROOT}）の取得に失敗しました（terraform_gcp_infra_apply が完了しているか確認してください）" >&2
+          exit 1
+        }
+      if [ -z "${APP_DB_ENDPOINT}" ]; then
+        echo "ERROR: platform_secrets.database_endpoints[\"app-db\"] が空です" >&2
+        exit 1
+      fi
+      export APP_DB_ENDPOINT
+      echo "APP_DB_ENDPOINT=${APP_DB_ENDPOINT}"
+    # 「: 」を含む文字列は YAML では別の記法になるため、ブロックにして書く。
+    - |
+      echo "schema:load:gcp 対象環境: gcp/${GCP_ENVIRONMENT}"
+    # schema-loader-configmap.yaml は AWS と共通（schema.json は DB 非依存）
+    - kubectl apply -f "kubernetes/${GCP_ENVIRONMENT}/scalardb/schema-loader-configmap.yaml"
+    # 既存 Job を削除してから再作成（Job の immutable フィールドにより apply は2回目以降失敗するため）
+    - kubectl delete job/scalardb-schema-loader -n scalardb --ignore-not-found
+    # google/cloud-sdk には envsubst（gettext-base）が無いため sed で ${APP_DB_ENDPOINT} だけを置換する
+    # （SCALAR_DB_USERNAME 等の他の ${...} は Pod 内で展開させるので残す）。
+    # sed の区切り・置換文字に当たる値を入れないよう、ホスト名/IP の文字だけを許す。
+    - |
+      case "${APP_DB_ENDPOINT}" in
+        *[!A-Za-z0-9.-]*)
+          echo "ERROR: APP_DB_ENDPOINT にホスト名/IP 以外の文字があります: ${APP_DB_ENDPOINT}" >&2
+          exit 1 ;;
+      esac
+      sed "s|\${APP_DB_ENDPOINT}|${APP_DB_ENDPOINT}|g" \
+        "kubernetes/${GCP_ENVIRONMENT}/scalardb/schema-loader-job.yaml" > /tmp/schema-loader-job.yaml
+      # 置換漏れ・マニフェスト側の書式変更を、Job を作る前に落とす（コメント行は見ない）
+      if grep -v '^[[:space:]]*#' /tmp/schema-loader-job.yaml | grep -qF '${APP_DB_ENDPOINT}' \
+        || ! grep -v '^[[:space:]]*#' /tmp/schema-loader-job.yaml | grep -qF "//${APP_DB_ENDPOINT}:"; then
+        echo "ERROR: schema-loader-job.yaml の \${APP_DB_ENDPOINT} を置換できませんでした" >&2
+        exit 1
+      fi
+      kubectl apply -f /tmp/schema-loader-job.yaml
+    - |
+      kubectl wait --for=condition=complete --timeout=300s job/scalardb-schema-loader -n scalardb &
+      COMPLETE_PID=$!
+      kubectl wait --for=condition=failed --timeout=300s job/scalardb-schema-loader -n scalardb && exit 1 &
+      FAILED_PID=$!
+      wait -n; kill $COMPLETE_PID $FAILED_PID 2>/dev/null || true
+  after_script:
+    # Job は ttlSecondsAfterFinished: 300 で消えるため、結果の記録はこのログが唯一の置き場所。
+    # kubeconfig を消す前に取る。after_script は別シェルで kubectl_install の PATH が効かないため再度前に出す。
+    # -l 指定時の既定は末尾10行なので、スタックトレースが切れないよう --tail=-1 で全行を残す。
+    - export PATH="/usr/local/bin:${PATH}"
+    - kubectl logs -n scalardb -l job-name=scalardb-schema-loader --tail=-1 || true
+    - !reference [.gcp_kubectl_base, after_script]
+  rules:
+    # staging 向け（GCP_ENVIRONMENT=staging のときだけ当たる。AWS の schema:load と同じく
+    # 実行し忘れ防止のため allow_failure: false）。GCP_ENVIRONMENT は今は test なので当たらない。
+    # staging 用の schema-loader が整うまでは、押すと before_script 先頭の ERROR（gcp/staging 用の schema-loader は未整備）で止まる。
+    # test 向けの行より先に置く（先に当たった行が使われる）。
+    - if: '$GCP_ENVIRONMENT == "staging" && $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      when: manual
+      allow_failure: false
+    - if: '$GCP_ENVIRONMENT == "staging" && $CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+      when: manual
+      allow_failure: false
+    # MR パイプライン・main 以外の web は apply SA を impersonate できない（WIF が main 限定）ため置かない。
+    # CLOUD 未指定でも出す（terraform_gcp_k8s_apply と同じ条件）。
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main" && ($CLOUD == null || $CLOUD == "" || $CLOUD == "gcp")'
+      when: manual
+      allow_failure: true
+    # main push（terraform_gcp_k8s_apply 完了後に人が判断して実行する）
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      when: manual
+      allow_failure: true
+
+# ============================================================
+# EMR 起動 / 停止（コスト最適化）
+# 自動停止: CI/CD > Schedules > 「0 22 * * *」(JST, Asia/Tokyo) / Variables: EMR_JOB=stop
+#   ENVIRONMENT=test のものは aws-test に載る。平日 22:30 に同じ Runner で setup_test_mutation_full
+#   （最長 720 分）が始まるので、時刻を遅らせるときはそれより前に終わるようにすること。
+# 手動実行: Run pipeline（main ブランチ）から EMR_JOB=start / stop を指定、
+#           または main ブランチのパイプラインから手動トリガー
+# ============================================================
+
+# ============================================================
+# GCP 環境の起動・停止（Scheduled Pipeline）
+# 停止: CI/CD > Schedules > 「0 21 * * 1-5」と「30 21 * * 1-5」(Asia/Tokyo 平日) / Variables: ENV_JOB=stop, CLOUD=gcp
+# 起動: CI/CD > Schedules > 「0 9 * * 1-5」(Asia/Tokyo 平日) / Variables: ENV_JOB=start, CLOUD=gcp
+#
+# どちらも GCP Runner の上で動く（停止前の Pod の削除と起動後の確認に kubectl が要り、GKE の
+# コントロールプレーンは社内 IP と NAT 出口 IP からしか届かない）。その Runner VM 自身はインスタンススケジュール
+# （terraform/environments/gcp/<環境>/infra の instance_schedule）が 22:00 に止め、平日 8:30 に
+# 起こす。スケジュールの時刻を変えるときは tfvars の instance_schedule と組で変えること。
+# スケジュール 3 本は scripts/setup-gcp-test.sh enable-schedules が登録する（時刻は同スクリプトの
+# desired_schedules。tfvars と下の env:stop:gcp の timeout との噛み合わせは setup-gcp-test.spec.sh が照合する）。
+#
+# 停止を平日だけにするのは、土日は Runner VM が居ないため。毎日にすると土日のジョブが
+# Runner の無いまま pending で失敗し、下の「スケジュールの失敗通知メール」が毎週の誤報に埋もれる。
+# 21:30 の 2 本目は、21:00 の停止の後から VM 停止までの間に infra の apply が流れて環境が
+# 起きた場合に止め直すため。止まっていれば何も変えずに終わる。GitLab のスケジュールは定刻から
+# 10 分ほど遅れて始まる（実測）ので、止め直す仕事（8 分前後）が 22:00 までに終わる時刻に置く。
+#
+# apply SA の WIF は main 限定のため rules も main に限る。
+#
+# 失敗は Slack（SLACK_WEBHOOK_MONITORING）に出す。止め損ねれば一晩課金が続き、
+# 起こし損ねれば Cloud SQL は自分では起きない。Runner VM が居なくてジョブ自体が
+# 始まらなかった場合はここを通らない（スケジュールの失敗通知メールでしか分からない）。
+#
+# ジョブの timeout で切られると after_script は走らない。RUNNER_SCRIPT_TIMEOUT で script を先に
+# 切り、通知を走らせる。そのとき CI_JOB_STATUS は failed ではなく timedout になる
+# （gitlab-runner の common/build.go）ため、通知は success 以外の全部で出す。
+# ============================================================
+.env_gcp_notify:
+  after_script:
+    - |
+      if [ "${CI_JOB_STATUS}" != "success" ] && [ -n "${SLACK_WEBHOOK_MONITORING:-}" ]; then
+        curl -fsS -X POST -H 'Content-type: application/json' \
+          --data "{\"text\":\"*GCP ${GCP_ENVIRONMENT} 環境の ${CI_JOB_NAME} が失敗した（${CI_JOB_STATUS}）* ${CI_JOB_URL}\"}" \
+          "${SLACK_WEBHOOK_MONITORING}" \
+          && echo "Slack に通知した" \
+          || echo "Slack への通知に失敗した"
+      fi
+    - !reference [.gcp_kubectl_base, after_script]
+
+env:stop:gcp:
+  extends: .gcp_kubectl_base
+  stage: ops
+  needs: []
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かず、WIF の audience が空のまま組み立てられて失敗する。
+  # action: access は deployment を作らない。ops 用の名前にして infra / k8s の outdated 判定と混ぜない。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-ops
+    action: access
+  # 停止中の apply は環境を起こす。infra の apply と重ならないよう同じ resource_group に入れる。
+  resource_group: "terraform-gcp-${GCP_ENVIRONMENT}-infra"
+  # 21:00 の回が打ち切られても、同じ resource_group で待たされた 21:30 の回が 22:00 の Runner VM
+  # 停止までに終わる長さにする（実測は 8 分前後。照合は setup-gcp-test.spec.sh）。
+  timeout: 30m
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_APPLY_SERVICE_ACCOUNT}"
+    # script + after_script の上限を timeout より短くし、イメージの取得・clone の分を残す。
+    RUNNER_SCRIPT_TIMEOUT: 25m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 3m
+  script:
+    - ./scripts/env-gcp.sh stop
+  after_script:
+    - !reference [.env_gcp_notify, after_script]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ENV_JOB == "stop" && $CLOUD == "gcp"'
+      when: always
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "web" && $CLOUD == "gcp"'
+      when: manual
+      allow_failure: true
+
+env:start:gcp:
+  extends: .gcp_kubectl_base
+  stage: ops
+  needs: []
+  # WIF の CI 変数4本は environment_scope（gcp-test-* / gcp-staging-*）で環境ごとに分ける。
+  # environment: の無いジョブには値が届かず、WIF の audience が空のまま組み立てられて失敗する。
+  # action: access は deployment を作らない。ops 用の名前にして infra / k8s の outdated 判定と混ぜない。
+  environment:
+    name: gcp-${GCP_ENVIRONMENT}-ops
+    action: access
+  resource_group: "terraform-gcp-${GCP_ENVIRONMENT}-infra"
+  # 待ちの上限は Cloud SQL の起動 30 分、GKE の操作待ち（プールのリサイズごとに最大 30 分）、ノードの Ready 15 分、
+  # Pod が揃う 30 分、起動後の追加の確認（Vault・ESO。有効にした環境だけ）全体で 5 分。
+  # 効くのは下の RUNNER_SCRIPT_TIMEOUT（82m）。上限の和はこれを超えうるが、すべてが上限まで使われる日は
+  # 想定していない（GKE の操作待ちは回数が決まらないので、和を spec で縛れていない）。
+  timeout: 90m
+  variables:
+    GCP_SERVICE_ACCOUNT: "${GOOGLE_APPLY_SERVICE_ACCOUNT}"
+    RUNNER_SCRIPT_TIMEOUT: 82m
+    RUNNER_AFTER_SCRIPT_TIMEOUT: 3m
+  script:
+    - ./scripts/env-gcp.sh start
+  after_script:
+    - !reference [.env_gcp_notify, after_script]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ENV_JOB == "start" && $CLOUD == "gcp"'
+      when: always
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "web" && $CLOUD == "gcp"'
+      when: manual
+      allow_failure: true

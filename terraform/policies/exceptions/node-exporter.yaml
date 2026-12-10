@@ -1,0 +1,62 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: node-exporter
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/description: >-
+      node-exporter はノードのメトリクスを取るため hostNetwork・hostPID・hostPort 9100 と
+      /proc・/sys・/ の hostPath（読み取り専用）を使う（chart prometheus-node-exporter 4.55.0）。
+      monitoring には Argo CD の staging project も書けて、ラベルは書く側が自由に付けられるので、
+      image・command・port・hostPath を chart が使う範囲に限る。範囲の外は例外から外れ、ポリシーに止められる。
+    example.io/issue: "docs/gcp/design/policy-and-scaling.md"
+    example.io/chart: prometheus-node-exporter@4.55.0
+spec:
+  policyRefs:
+  - name: disallow-host-namespaces
+    kind: ValidatingPolicy
+  - name: disallow-host-path
+    kind: ValidatingPolicy
+  - name: disallow-host-ports
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: node-exporter
+    expression: >-
+      object.metadata.namespace == 'monitoring' &&
+      object.metadata.?labels['app.kubernetes.io/name'].orValue('') == 'prometheus-node-exporter'
+  # autogen は例外にはかからないので、Pod と Pod を持つ kind（DaemonSet 等）の両方から spec を引く。
+  - name: image-is-node-exporter
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          c.image.startsWith('quay.io/prometheus/node-exporter:') ||
+          c.image.startsWith('quay.io/prometheus/node-exporter@')))
+  # hostNetwork では containerPort がそのままホストのポートになるので、containerPort も 9100 に限る。
+  - name: ports-within-chart
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          c.?ports.orValue([]).all(p, p.containerPort == 9100 && p.?hostPort.orValue(9100) == 9100)))
+  - name: host-paths-within-chart
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        s.?volumes.orValue([]).all(v, !has(v.hostPath) || v.hostPath.path in ['/proc', '/sys', '/']) &&
+        [s.?volumes.orValue([]).filter(v, has(v.hostPath)).map(v, v.name)].all(hp,
+          (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+            c.?volumeMounts.orValue([]).all(m, !(m.name in hp) || m.?readOnly.orValue(false)))))
+  # image（busybox ベース）にはシェルがあり、command を差し替えると hostPath の / からノードの全ファイル
+  # （同じノードの全 Pod の ServiceAccount トークン等）を読める。ENTRYPOINT（/bin/node_exporter）以外は動かさない。
+  # chart は args（node_exporter のフラグ）しか使わない。
+  - name: entrypoint-is-node-exporter
+    expression: >-
+      [object.kind == 'Pod' ? object.spec :
+        object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec].all(s,
+        (s.containers + s.?initContainers.orValue([]) + s.?ephemeralContainers.orValue([])).all(c,
+          !has(c.command)))

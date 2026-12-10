@@ -1,0 +1,3 @@
+# AWS test 環境: Vault Helm Chart 差分設定
+# values-awskms.yaml はモジュールが先に読み込む。このファイルはその上に重ねて適用される。
+

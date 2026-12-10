@@ -1,0 +1,7 @@
+# ScalarDB Cluster - Pod 数パターン: small（Staging / 検証用）
+# このファイルを app-scalardb.yaml の valueFiles に追加して使います。
+# 使い方: kubernetes/staging/overlays/aws/kustomization.yaml の
+#   components: を ../../base/scalardb/scale/small/ ⇄ ../../base/scalardb/scale/large/ に切り替えます。
+
+scalardbCluster:
+  replicaCount: 1

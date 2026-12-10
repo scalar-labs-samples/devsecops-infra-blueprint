@@ -1,0 +1,23 @@
+# Staging環境: 可用性のため2レプリカ
+# values-test.yaml（extraEnv / resources / nodeSelector 等）はモジュールが先に読み込む。
+# このファイルはその上に重ねて適用されるため、差分のみ記述する。
+#
+# PodAntiAffinity は codecentric/keycloakx chart の schema が affinity を string として
+# 定義しているため object での上書きが不可。affinity: "" は values-test.yaml から継承。
+
+replicas: 2
+
+# values-test.yaml は requests.cpu 250m だが staging の実測は 10m 未満。
+# system プールの予約過多を避けるため staging のみ下げる（limit 1000m は据え置き）。
+resources:
+  requests:
+    cpu: 100m
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# hostname / args はここに書かない。args の単一ソースは values.yaml で、外部公開する環境
+# （kong_gateway を渡した環境）の --hostname / --hostname-admin は
+# modules/kubernetes/keycloak の local.keycloak_external_hostname_args が values.yaml の
+# args に連結して最後に重ねる。test も同じ設定が要るため環境別 values には置かない。

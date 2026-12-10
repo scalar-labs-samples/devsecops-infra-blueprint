@@ -1,0 +1,21 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: kong-ingress-service
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/description: >-
+      Kong の ingress Service は Kong 自身の入口で、LoadBalancer が要る。
+      Kong Gateway Operator が名前に乱数を付けるので、名前ではなくラベルと type で外す。
+    example.io/issue: "docs/gcp/design/policy-and-scaling.md"
+spec:
+  policyRefs:
+  - name: restrict-service-type
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: kong-ingress-service
+    expression: >-
+      object.metadata.namespace == 'kong' &&
+      object.metadata.?labels['gateway-operator.konghq.com/dataplane-service-type'].orValue('') == 'ingress' &&
+      object.metadata.?labels['gateway.networking.k8s.io/gateway-name'].orValue('') == 'kong' &&
+      object.spec.?type.orValue('') == 'LoadBalancer'

@@ -1,0 +1,34 @@
+# External Secrets Operator Helm Chart version: 2.3.0
+# ESO App version: v2.3.0
+
+nodeSelector:
+  node-role: system
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# webhook / cert-controller は requests が無いと BestEffort になり、VPA の書き換えが QoS class の
+# 変更になって in-place resize できない。GKE の推奨値（webhook 2m/40Mi、cert-controller 4m/71Mi）を
+# 切り上げ、limits は staging と同じ。
+webhook:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+certController:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 96Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi

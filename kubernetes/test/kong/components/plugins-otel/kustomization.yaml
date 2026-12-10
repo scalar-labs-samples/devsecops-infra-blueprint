@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# opentelemetry は traces_endpoint が alloy.monitoring.svc を指すので、Alloy が居る overlay だけが読み込む。
+# AWS・GCP の test は monitoring（Alloy）が有効なので両方が読む。Alloy の無い overlay を作るときは外すこと
+# （外し忘れても kustomize は落ちず、Kong がトレースの送り先を引けないまま残る）。
+# tfvars の monitoring.enabled / enable_kong_otel とは結び付けていない。monitoring を false にした再構築中は
+# Alloy が居ないが、そのとき opentelemetry は送り先を引けないだけで、リクエスト処理は壊れないと見ている
+# （スパンを捨てるだけ。Alloy 無しでの実測はしていない）。traces を見たい環境では Alloy を戻すこと。
+
+# 適用の段階ラベル example.io/apply-stage: plugins を各マニフェストに付ける（理由と 2 段の適用は components/plugins/kustomization.yaml）。
+
+resources:
+  - opentelemetry.yaml

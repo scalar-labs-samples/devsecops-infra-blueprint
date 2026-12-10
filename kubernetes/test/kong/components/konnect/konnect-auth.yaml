@@ -1,0 +1,53 @@
+# Konnect認証設定
+# 前提: Vault に secret/test/kong.konnect_pat が登録済みであること
+# TODO: CLIができたらenvironment.yamlから自動生成予定
+
+# VaultからKonnect PATを取得してK8s Secretに自動同期
+#
+# staging（terraform/modules/kubernetes/kong-konnect/main.tf）との差:
+#   - refreshInterval は 5m で揃える（下記）
+#   - ExternalSecret 自体の名前は staging が konnect-api-auth、test は
+#     konnect-api-auth-secret。揃えるには改名が要るが、apply -k は prune しないため
+#     旧名の ExternalSecret が残り、同じ target Secret を2つが同期する状態になる。
+#     改名は Secret を消してからの作業になるのでここでは揃えない。
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: konnect-api-auth-secret
+  namespace: kong
+spec:
+  # staging（terraform/modules/kubernetes/kong-konnect/main.tf、F-06 対策で 5m）に揃える。
+  # 効くのは PAT ローテーション時の追従（最大1時間 → 5分）で、初回同期が失敗したときの
+  # 復旧時間はこの値では決まらない。ESO は作成・更新の直後に1回強制同期し、失敗後は
+  # refreshInterval ではなく自前のバックオフで再試行するため（AWS test で
+  # refreshInterval: 1h のまま失敗し続けている ExternalSecret の UpdateFailed イベントは
+  # 約7分間隔。実測）、いずれにせよ GATEWAY_WAIT_TIMEOUT（既定 300 秒）の
+  # 中では1回しか試行されない。
+  refreshInterval: 5m
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+  target:
+    name: konnect-api-auth-secret
+    template:
+      metadata:
+        labels:
+          konghq.com/credential: konnect
+          konghq.com/secret: "true"
+  data:
+    - secretKey: token
+      remoteRef:
+        key: test/kong
+        property: konnect_pat
+---
+# Kong OperatorにKonnect認証Secretを参照させる設定
+kind: KonnectAPIAuthConfiguration
+apiVersion: konnect.konghq.com/v1alpha1
+metadata:
+  name: konnect-api-auth
+  namespace: kong
+spec:
+  type: secretRef
+  secretRef:
+    name: konnect-api-auth-secret
+  serverURL: us.api.konghq.com

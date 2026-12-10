@@ -1,0 +1,17 @@
+# seal_stanza の差し込みと直書きが両方ある。
+server:
+  ha:
+    enabled: true
+    raft:
+      enabled: true
+      config: |
+        storage "raft" {
+          path = "/vault/data"
+        }
+
+        ${indent(8, seal_stanza)}
+
+        seal "awskms" {
+          region     = "${region}"
+          kms_key_id = "${kms_key_id}"
+        }

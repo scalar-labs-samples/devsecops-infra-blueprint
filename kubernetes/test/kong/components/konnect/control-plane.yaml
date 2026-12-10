@@ -1,0 +1,23 @@
+# KonnectGatewayControlPlane。Konnect 上の Control Plane を K8s リソースとして管理する。
+# spec.createControlPlaneRequest.name は Konnect 側の名前でクラウドごとに違うため、
+# ここには持たせず overlays/<cloud>/control-plane-patch.yaml が入れる。
+apiVersion: konnect.konghq.com/v1alpha2
+kind: KonnectGatewayControlPlane
+metadata:
+  name: my-infra-test-control-plane
+  namespace: kong
+spec:
+  createControlPlaneRequest:
+    # KIC モード。アプリ namespace 所有の HTTPRoute を KIC が翻訳して DataPlane に反映する。
+    # CLUSTER_TYPE_CONTROL_PLANE（Konnect 同期モデル）では KIC が動かず HTTPRoute が無視される。
+    # Gateway の ControlPlaneReady 解決には DataPlane の Admin API（8444）が必要なため、
+    # base/gateway-configuration.yaml で KONG_ADMIN_LISTEN を有効にしている。
+    #
+    # ⚠️ cluster_type を変更する場合は既存リソースの削除が必要:
+    #   kubectl delete konnectgatewaycontrolplane -n kong my-infra-test-control-plane
+    #   その後 KonnectExtension / KongDataPlaneClientCertificate が古い Control Plane ID を
+    #   参照したままになり DataPlane が 401 で繋がらないことがある。
+    cluster_type: CLUSTER_TYPE_K8S_INGRESS_CONTROLLER
+  konnect:
+    authRef:
+      name: konnect-api-auth

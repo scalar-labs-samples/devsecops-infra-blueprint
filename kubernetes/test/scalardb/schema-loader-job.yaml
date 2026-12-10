@@ -1,0 +1,105 @@
+# ScalarDB Schema Loader Job
+# coordinator テーブルとテスト用テーブルを作成する
+# 実行: kubectl apply -f schema-loader-job.yaml
+# 確認: kubectl logs -n scalardb -l job-name=scalardb-schema-loader
+#
+# APP_DB_ENDPOINT は apply 前に envsubst で APP_DB_ENDPOINT のみ展開する:
+#   envsubst '${APP_DB_ENDPOINT}' < schema-loader-job.yaml | kubectl apply -f -
+# ※ envsubst（引数なし）は全変数を展開してしまい SCALAR_DB_USERNAME 等が空になるため注意
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: scalardb-schema-loader
+  namespace: scalardb
+spec:
+  ttlSecondsAfterFinished: 300  # 完了後 5 分で自動削除
+  template:
+    metadata:
+      # Kyverno require-labels
+      labels:
+        app: scalardb-schema-loader
+        team: infra
+        env: test
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        node-role: app
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: schema
+          configMap:
+            name: scalardb-schema
+        - name: config
+          emptyDir: {}
+      initContainers:
+        - name: create-config
+          image: busybox:1.36.1
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              # $SCALAR_DB_USERNAME / $SCALAR_DB_PASSWORD はコンテナの env から展開される
+              # APP_DB_ENDPOINT は apply 前に envsubst で展開済みのため固定値として埋め込まれる
+              printf 'scalar.db.storage=jdbc\nscalar.db.contact_points=%s\nscalar.db.username=%s\nscalar.db.password=%s\n' \
+                "jdbc:postgresql://${APP_DB_ENDPOINT}:5432/scalardb?sslmode=require" \
+                "${SCALAR_DB_USERNAME}" \
+                "${SCALAR_DB_PASSWORD}" \
+                > /config/database.properties
+          env:
+            - name: SCALAR_DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: scalardb-secret
+                  key: SCALAR_DB_USERNAME
+            - name: SCALAR_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: scalardb-secret
+                  key: SCALAR_DB_PASSWORD
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+      containers:
+        - name: schema-loader
+          image: ghcr.io/scalar-labs/scalardb-schema-loader:3.17.3
+          args:
+            - --config
+            - /config/database.properties
+            - --schema-file
+            - /schema/schema.json
+            - --coordinator
+            # --repair-all は既存テーブルの修復用。初回は不要（テーブルが存在しないとエラーになる）
+            # テーブル作成は冪等（既存テーブルはスキップされる）
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: schema
+              mountPath: /schema
+            - name: config
+              mountPath: /config

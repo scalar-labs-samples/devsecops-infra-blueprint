@@ -1,0 +1,36 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Konnect 接続（components/konnect）だけが前提のプラグイン。Alloy・Keycloak の値は要らない。
+# Konnect に繋がる overlay が読み込む（AWS・GCP の test は両方とも繋がる）。
+# 以前は scripts/setup-test.sh の phase6_plugins が plugins/*.yaml をグロブで apply -f し、GCP は
+# apply-kong.sh が名前を指して当てていた。ここに列挙するので、ファイルを置いても列挙しなければ
+# 適用されず、列挙して消し忘れれば kustomize が落ちる（scripts/check-kong-kustomize.sh が両方向を見る）。
+# ⚠️ 逆に、列挙から外してもクラスタからは消えない（kubectl apply -k は prune しない）。global な KongClusterPlugin は
+#    外したあとも全ルートに掛かり続けるので、外す MR の apply 後チェックリストに kubectl delete を入れること。
+# injection-protection は Enterprise で、DataPlane が Konnect からライセンスを受け取っていることが前提。
+# Konnect に繋がない overlay を作るときは components/konnect と一緒にこの component も外すこと。
+# 前提のあるものは別の component に分けてある:
+#   plugins-otel       Alloy が居ること（AWS・GCP の test は居る）
+#   plugins-enterprise Konnect のライセンスと Keycloak のレルム名（overlay の patch で入れる）
+
+# 適用の段階を示すラベル example.io/apply-stage: plugins を、このディレクトリの各マニフェストの metadata.labels に直接書く
+# （Component の labels: は overlay 全体、Gateway なども含めて付けてしまうので使えない）。初回の適用は、
+# injection-protection（Enterprise）がライセンス受領前の DataPlane に届くのを避けるため 2 段にする:
+#   1. kubectl apply -k <overlay> -l 'example.io/apply-stage!=plugins'   Gateway・Konnect 系（プラグインを除く）
+#   2. Gateway が Programmed になってから kubectl apply -k <overlay>    プラグインも含めた全体（1 の分は変化なし）
+#      （GCP の apply-kong.sh はさらに DataPlane Pod の Ready と LB まで待つ。AWS 版の setup スクリプト は Gateway の Programmed まで）
+# 実装は scripts/setup-test.sh の phase6_gateway_apply / phase6_plugins_apply と scripts/setup-gcp-test/apply-kong.sh。
+# プラグインがこのラベルを持たないと 1 の段階で Gateway と同時に入る。新しいマニフェストを足すときは必ず付けること
+# （scripts/check-kong-kustomize.sh が、描画結果の全プラグインにあること・プラグイン以外に無いことを見る）。
+
+resources:
+  - basic-auth.yaml
+  - bot-detection.yaml
+  - correlation-id.yaml
+  - file-log.yaml
+  - injection-protection.yaml
+  - key-auth.yaml
+  - prometheus.yaml
+  - request-size-limiting.yaml
+  - response-transformer.yaml

@@ -1,0 +1,81 @@
+# 正: リポジトリのグローバル 2 本と、対象外の種別。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: request-size-limiting
+  labels:
+    global: "true"
+plugin: request-size-limiting
+config:
+  allowed_payload_size: 10
+---
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: bot-detection
+  labels:
+    global: "true"
+plugin: bot-detection
+---
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: oidc-app
+  namespace: app
+plugin: openid-connect
+---
+# 誤: 名前は種別と同じだが global ラベルが無い（ルートに付けられる）。名前の条件では落ちず、ラベルの条件だけで落ちる。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: response-transformer
+plugin: response-transformer
+---
+# 誤: グローバルだが名前が種別と違う（二重にグローバルが掛かる）。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: violate-other-name
+  labels:
+    global: "true"
+plugin: response-transformer
+---
+# 誤: request-size-limiting の側の確認。グローバルだが名前が違う（種別の一覧から request-size-limiting が
+# 外れると、ここが通ってしまう）。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: violate-request-size-limiting
+  labels:
+    global: "true"
+plugin: request-size-limiting
+---
+# 誤: bot-detection・injection-protection の側の確認（種別の一覧から外れると、ここが通ってしまう）。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: violate-bot-detection
+  labels:
+    global: "true"
+plugin: bot-detection
+---
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: violate-injection-protection
+  labels:
+    global: "true"
+plugin: injection-protection
+---
+# 誤: アプリの namespace の KongPlugin（konghq.com/plugins 注釈でルートに付けられる）。名前もラベルも
+# グローバル側と同じにして、kind の条件だけで落ちるようにする。
+# kyverno test は結果を名前で突き合わせ、kind では区別しない。上の KongClusterPlugin response-transformer
+# （誤）と同名にして、どちらも fail を期待する（pass を期待する名前とは同名にしない）。
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: response-transformer
+  namespace: app
+  labels:
+    global: "true"
+plugin: response-transformer

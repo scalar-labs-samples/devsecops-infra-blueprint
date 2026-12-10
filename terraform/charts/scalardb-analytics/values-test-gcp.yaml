@@ -1,0 +1,50 @@
+# GCP test 環境固有設定。values-test.yaml（AWS 専用の値で埋まっている）の代わりに、
+# modules/kubernetes/scalardb-analytics の env_values_override で差し替えて読む。
+# helm は文字列の値を丸ごと置き換えるため、properties は extra_values_files で部分上書きできない。
+#
+# ANALYTICS_DB_ENDPOINT / ANALYTICS_DB_PORT / METERING_BUCKET / ANALYTICS_SERVER_IMAGE_TAG は Terraform templatefile() で展開する
+# （$${env:...} は templatefile() がコロンでエラーにするためのエスケープ）。
+# 機密値は ESO が Vault から K8s Secret に同期し、env:VAR_NAME 構文で properties に注入する。
+# メータリングの認証情報は持たない（Workload Identity。Application Default Credentials を使う）。
+
+scalarDbAnalyticsServer:
+  nodeSelector:
+    node-role: app
+
+  # chart の appVersion に任せない（chart を上げても Server の版が変わらないようにする）。
+  # 値は helm_charts.scalardb_analytics.image_tag。Dataproc の Spark コネクタの版と整合ガードで照合する。
+  image:
+    tag: "${ANALYTICS_SERVER_IMAGE_TAG}"
+
+  secretName: "scalardb-analytics-server-secret"
+
+  serviceAccount:
+    # SA は terraform/modules/kubernetes/scalardb-analytics/main.tf で作成
+    # このチャートは既存 SA の名前を指定するだけで自分では作らない
+    serviceAccountName: "scalardb-analytics-server"
+    automountServiceAccountToken: true
+
+  # クラスタ外向けの Service（Dataproc 用の内部 LoadBalancer）はモジュールが別に作る。
+  # chart の Service は loadBalancerIP / loadBalancerSourceRanges を受けないため、
+  # ここでは scalarDbAnalyticsServer.service を書かず ClusterIP のままにする。
+  # extraVolumes / extraVolumeMounts も書かない（RDS CA のマウントは AWS 専用で、
+  # このファイルは values-test.yaml を読まないので打ち消しも要らない）。
+
+  # metering の認証は Workload Identity（KSA の iam.gke.io/gcp-service-account）で、キーは書かない。
+  # 公式の GCP 手順には containerName ではなく bucket_name の記述もある。どちらが効くかで確かめる。
+  properties: |
+    # Catalog DB (Analytics メタデータ用 PostgreSQL。Cloud SQL を PSC 経由で参照)
+    scalar.db.analytics.server.db.contact_points=jdbc:postgresql://${ANALYTICS_DB_ENDPOINT}:${ANALYTICS_DB_PORT}/analytics?sslmode=require&sslfactory=org.postgresql.ssl.NonValidatingFactory
+    scalar.db.analytics.server.db.username=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_USERNAME}
+    scalar.db.analytics.server.db.password=$${env:SCALAR_DB_ANALYTICS_SERVER_DB_PASSWORD}
+
+    # Metering (GCS)
+    # metering.storage.prefix を設定すると current が <prefix>/current に移り、modules/gcp/storage の
+    # analytics_metering_current_overwrite の条件式（バケット直下の current）と合わなくなる。設定するなら両方直す
+    # （kubernetes 層の整合ガードの prefix の検査が plan で止める）。
+    scalar.db.analytics.server.metering.storage.provider=google-cloud-storage
+    scalar.db.analytics.server.metering.storage.containerName=${METERING_BUCKET}
+
+    # License
+    scalar.db.analytics.server.licensing.license_key=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_KEY}
+    scalar.db.analytics.server.licensing.license_check_cert_pem=$${env:SCALAR_DB_ANALYTICS_SERVER_LICENSING_LICENSE_CHECK_CERT_PEM}

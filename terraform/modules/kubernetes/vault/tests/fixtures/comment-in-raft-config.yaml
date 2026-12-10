@@ -1,0 +1,13 @@
+# raft の config のコメントに seal "…" と書いても、実体が 1 つなら通る。seal と " の間の空白も許す。
+server:
+  ha:
+    enabled: true
+    raft:
+      enabled: true
+      config: |
+        storage "raft" {
+          path = "/vault/data"
+        }
+
+        # seal "awskms" は charts/vault/seal-awskms.hcl.tftpl から差し込む
+        ${indent(8, seal_stanza)}

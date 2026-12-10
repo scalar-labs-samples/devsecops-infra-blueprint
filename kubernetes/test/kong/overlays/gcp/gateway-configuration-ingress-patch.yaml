@@ -1,0 +1,24 @@
+# GCP 固有差分。base に対して足すのはこの annotation 1行だけで、
+# nodeSelector / KONG_ADMIN_LISTEN / resources / listener / allowedRoutes は
+# base 側で3クラウド共通に保つ（overlay で上書きしないこと）。
+#
+# spec.extensions（KonnectExtension 参照）はここでは持たない。
+# components/konnect/gateway-configuration-extensions-patch.yaml が入れる（
+# kustomization.yaml の components: 参照経由）。同じ GatewayConfiguration に
+# component → overlay の順で当たる。
+#
+# cloud.google.com/l4-rbs は annotation 無しの既定（target pool ベース）を
+# バックエンドサービスベースに変えるもので、Service 作成時にしか効かない。後から足しても
+# 変換されず Gateway ごと作り直しになるため、初回適用のこの overlay で必ず含めること。
+apiVersion: gateway-operator.konghq.com/v2beta1
+kind: GatewayConfiguration
+metadata:
+  name: kong-configuration
+  namespace: kong
+spec:
+  dataPlaneOptions:
+    network:
+      services:
+        ingress:
+          annotations:
+            cloud.google.com/l4-rbs: "enabled"

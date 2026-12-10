@@ -1,0 +1,285 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-node-exporter
+# policies/exceptions/node-exporter.yaml だけを載せる（skip がこの例外から来たと言えるように、1 テスト 1 例外）。
+# app/ は例外の外の pass・fail のケース。同じ namespace・同じ spec でも、ラベルが違えば外れない。
+policies:
+- ../../pod-security-baseline/disallow-host-namespaces.yaml
+- ../../pod-security-baseline/disallow-host-path.yaml
+- ../../pod-security-baseline/disallow-host-ports.yaml
+exceptions:
+- ../../exceptions/node-exporter.yaml
+resources:
+- resources.yaml
+results:
+- policy: disallow-host-namespaces
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-namespaces
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/not-node-exporter
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-namespaces
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/not-node-exporter-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - monitoring/not-node-exporter
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-path
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-path
+  resources:
+  - monitoring/not-node-exporter-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - app/compliant
+  kind: DaemonSet
+  result: pass
+- policy: disallow-host-ports
+  resources:
+  - app/violate-all
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter
+  kind: DaemonSet
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - monitoring/not-node-exporter
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - app/compliant-pod
+  kind: Pod
+  result: pass
+- policy: disallow-host-ports
+  resources:
+  - app/violate-all-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-pod
+  kind: Pod
+  result: skip
+- policy: disallow-host-ports
+  resources:
+  - monitoring/not-node-exporter-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-extra-port
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-host-var-run
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-other-image
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-writable-root
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-extra-port-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-host-var-run-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-other-image-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-writable-root-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-extra-port
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-host-var-run
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-other-image
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-writable-root
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-extra-port-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-host-var-run-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-other-image-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-writable-root-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-extra-port
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-host-var-run
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-other-image
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-writable-root
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-extra-port-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-host-var-run-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-other-image-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-writable-root-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-namespaces
+  resources:
+  - monitoring/node-exporter-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-path
+  resources:
+  - monitoring/node-exporter-command-override-pod
+  kind: Pod
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-command-override
+  kind: DaemonSet
+  result: fail
+- policy: disallow-host-ports
+  resources:
+  - monitoring/node-exporter-command-override-pod
+  kind: Pod
+  result: fail

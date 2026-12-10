@@ -1,0 +1,20 @@
+scalarDbAnalyticsServer:
+  nodeSelector:
+    # AWS EKS の node-role ラベルを上書き（null で削除）し、AKS のラベルに差し替える
+    node-role: null
+    kubernetes.azure.com/agentpool: app
+
+  # AWS RDS CA 証明書は Azure PostgreSQL では不要なため空リストで上書きする
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  # TODO: metering は Azure Blob Storage に変更が必要。
+  # enabled = true にする前に properties 全体をここで再定義すること
+  # （Helm は string 値を完全置換するため、metering 部分だけの差し替えは不可）。
+  #
+  # Azure Blob Storage の設定:
+  #   scalar.db.analytics.server.metering.storage.provider=azureblob
+  #   scalar.db.analytics.server.metering.storage.containerName=<Azure Blob コンテナ名>
+  #   scalar.db.analytics.server.metering.storage.accessKeyId=<ストレージアカウント名>
+  #   scalar.db.analytics.server.metering.storage.secretAccessKey=<ストレージアカウントキー>
+  # accessKeyId / secretAccessKey は Vault 経由で環境変数に注入する（$${env:...} 記法）。

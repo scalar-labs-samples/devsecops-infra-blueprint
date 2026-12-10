@@ -1,0 +1,176 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: compliant
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: compliant-spaces
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc, ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-restrict-httproute-hostname
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - other.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-restrict-httproute-hostname-empty
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-restrict-httproute-hostname-nosub
+  namespace: nosub
+  annotations:
+    konghq.com/plugins: app-oidc,ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - .example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-require-httproute-auth-plugin
+  namespace: app
+  annotations:
+    konghq.com/plugins: ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-require-httproute-ip-restriction
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,my-ip-restriction-disabled
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-require-httproute-ip-restriction-wildcard
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,ip-*
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-no-plugins-annotation
+  namespace: app
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: violate-restrict-httproute-hostname-partial
+  namespace: app
+  annotations:
+    konghq.com/plugins: app-oidc,ip-restriction
+spec:
+  parentRefs:
+  - name: kong
+    namespace: kong
+  rules:
+  - backendRefs:
+    - name: svc
+      port: 80
+  hostnames:
+  - app.example.com
+  - other.example.com

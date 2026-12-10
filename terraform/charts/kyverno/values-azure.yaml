@@ -1,0 +1,20 @@
+# Kyverno AKS 用 nodeSelector オーバーライド
+# values-test.yaml の node-role: system（AWS/GCP 用カスタムラベル）を
+# AKS システムノードプールの予約ラベルで上書きする。
+# 長期的には modules/azure/kubernetes-cluster に node_labels を追加して
+# AWS/GCP と同じ node-role: system に揃える別 MR で対応する。
+admissionController:
+  nodeSelector:
+    kubernetes.azure.com/agentpool: system
+
+backgroundController:
+  nodeSelector:
+    kubernetes.azure.com/agentpool: system
+
+cleanupController:
+  nodeSelector:
+    kubernetes.azure.com/agentpool: system
+
+reportsController:
+  nodeSelector:
+    kubernetes.azure.com/agentpool: system

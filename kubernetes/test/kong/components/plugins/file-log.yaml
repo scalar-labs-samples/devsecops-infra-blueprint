@@ -1,0 +1,25 @@
+# KongClusterPlugin: file-log（グローバル適用・Traces → Logs 相関）
+# proxy の標準アクセスログ（nginx のテキスト形式）は
+# gateway-configuration.yaml の KONG_PROXY_ACCESS_LOG=off で止め、JSON はこのプラグインだけが出す。
+# labels.global: "true" で KIC が全ルートに自動適用する（旧 KongPluginBinding Global を置換）。
+# Kong 3.5+ では OTel プラグインと組み合わせると trace_id が自動注入される。
+# 形式: "trace_id": {"w3c": "32桁hex"} → Loki で | json | line_format で w3c を抽出する。
+# ⚠️ この JSON は request.headers と request.querystring をまるごと含み、Kong が伏せるのは authorization 系だけ。
+#    cookie・apikey・クエリの code などを伏せるのは Alloy の stage.replace で、効くのは Alloy を通る経路だけ。
+#    kubectl logs では伏せ字なしで見える。GCP test は GKE が stdout を Cloud Logging の _Default にも取り込むので、
+#    _Default の除外を先に apply してからこのプラグインを当てる（先に当てると伏せ字なしの行が 30 日残る）。
+#    apply-kong はその除外を照会し、無ければ何も当てずに止まる。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: file-log
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: file-log
+config:
+  path: /dev/stdout
+  reopen: false

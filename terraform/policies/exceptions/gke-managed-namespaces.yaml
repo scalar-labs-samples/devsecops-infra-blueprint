@@ -1,0 +1,52 @@
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: gke-managed-namespaces
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/description: >-
+      GKE が入れる namespace（anetd・netd・gke-metadata-server・Managed Prometheus・GPU 向け addon・
+      クラスタの観測用の kube-state-metrics〔gke-managed-cim〕等）。
+      中身はクラウドが管理していて、ラベルも許可リストも
+      特権（hostNetwork・hostPath・capabilities）もこちらで変えられないので、namespace ごと外す。
+      kube-system は webhook の対象外で resourceFilters にも入っているが、新型の background scan では
+      評価されるため例外が要る（2026-10-21、minikube v1.19.1）。
+      ここにはクラウドが入れるものだけを足す。自分で入れるツールはラベル・許可リスト・ツール単位の例外で直す。
+      GKE が addon を新しい namespace（gke-managed-* 等）に入れて DaemonSet が FailedCreate になったら、
+      下の matchConditions の一覧に足す（除外リストには戻さない。aws/test・aws/staging・gcp/test から廃止した）。
+    example.io/issue: "docs/gcp/design/policy-and-scaling.md"
+spec:
+  policyRefs:
+  - name: require-labels
+    kind: ValidatingPolicy
+  - name: restrict-image-allowlist
+    kind: ValidatingPolicy
+  - name: restrict-service-type
+    kind: ValidatingPolicy
+  - name: disallow-capabilities
+    kind: ValidatingPolicy
+  - name: disallow-host-namespaces
+    kind: ValidatingPolicy
+  - name: disallow-host-path
+    kind: ValidatingPolicy
+  - name: disallow-host-ports
+    kind: ValidatingPolicy
+  - name: disallow-host-process
+    kind: ValidatingPolicy
+  - name: disallow-privileged-containers
+    kind: ValidatingPolicy
+  - name: disallow-proc-mount
+    kind: ValidatingPolicy
+  - name: disallow-selinux
+    kind: ValidatingPolicy
+  - name: restrict-seccomp
+    kind: ValidatingPolicy
+  - name: restrict-sysctls
+    kind: ValidatingPolicy
+  matchConditions:
+  - name: gke-managed-namespaces
+    expression: >-
+      object.metadata.namespace in [
+        'kube-system', 'kube-node-lease', 'kube-public',
+        'gmp-system', 'gmp-public', 'gke-managed-system', 'gke-managed-networking-dra-driver',
+        'gke-managed-cim']

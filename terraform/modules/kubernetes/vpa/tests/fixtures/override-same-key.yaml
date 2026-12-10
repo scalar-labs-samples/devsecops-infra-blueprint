@@ -1,0 +1,4 @@
+# 同じキーの上書きは重複ではない（values-gcp.yaml の kubecost-aggregator と同じ形）。
+targets:
+  velero:
+    maxAllowed: { memory: 4Gi }

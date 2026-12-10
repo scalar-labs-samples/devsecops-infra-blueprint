@@ -1,0 +1,48 @@
+# ScalarDB Cluster - Pod 数パターン: large（本番スケール）
+# このファイルを app-scalardb.yaml の valueFiles に追加して使います。
+# 使い方: kubernetes/staging/overlays/aws/kustomization.yaml の
+#   components: を ../../base/scalardb/scale/small/ ⇄ ../../base/scalardb/scale/large/ に切り替えます。
+# 公式 Production checklist に合わせ、3 Pod を別ノード（必須）・できるだけ別 AZ に置き、1 Pod 2vCPU / 4GB を確保する。
+#
+# 接続プール（min_idle/max_total）は変更しない。
+# 既に values-staging.yaml が 1 Pod でも 200 接続分の設定になっており、
+# 3 Pod でも問題ないため（変更する場合は scalardbClusterNodeProperties の再設計が必要）。
+# 「問題ない」のは接続数の上限（3 × 200 = 600、RDS max_connections 800）まで。staging の RDS は db.t3.small（2GiB）なので、
+# プールが埋まる負荷試験では FreeableMemory を見る（RDS のサイズはこの MR では変えない）。
+
+scalardbCluster:
+  replicaCount: 3
+
+  # limits は values.yaml（cpu 2 / memory 4Gi）。scalar-pool の xlarge（4 vCPU）には 1 ノード 1 Pod。
+  # scalar-pool の t3/t3a はバースト型（ベースライン 1.6 vCPU 相当）。2 vCPU を使い続けると余剰クレジット課金になる。
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+
+  # values-staging.yaml の "0%" のままだと更新のたびに 4 台目のノードが立つため 1 Pod ずつ入れ替える。
+  # schema が文字列のみで k8s は "1" を拒否するため % で書く（3 × 34% の切り捨てで 1）。
+  # 旧 Pod が Terminating の間（最大 90 秒）、hostname の required anti-affinity で新 Pod は Pending になる。
+  # Karpenter がこの間に 4 台目を立てるかは未確認。立っても consolidateAfter 5m で消える（large 切替時に確認）。
+  strategy:
+    rollingUpdate:
+      maxSurge: "0%"
+      maxUnavailable: "34%"
+
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: scalardb-cluster
+      # AZ 分散。chart（1.10.4〜1.12.1）が topologySpreadConstraints を出力しないため preferred で代用。
+      # 満たせなければ緩むので AZ 障害でも Pending にならない。chart が対応したら置き換える。
+      # 本番想定の 3 AZ なら 1 つずつ、staging の 2 AZ なら 2 と 1 に分かれる。
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: topology.kubernetes.io/zone
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: scalardb-cluster

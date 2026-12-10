@@ -1,0 +1,53 @@
+# ScalarDB 接続先カスタマイズ - PostgreSQL（RDS）
+# このファイルを app-scalardb.yaml の valueFiles に追加して使います。
+#
+# 接続先エンドポイントを contact_points に直接記載する。
+# エンドポイントは秘密情報ではないため git 管理で問題ない。
+# RDS を再作成した場合はここを更新して git push → ArgoCD が自動で反映する。
+# 💡 Aurora PostgreSQL も同じ設定で使用可能
+#
+# 使い方:
+#   kubernetes/staging/overlays/aws/scalardb/postgresql/kustomization.yaml を
+#   ArgoCD Application に適用することで自動的にこのファイルが読み込まれます。
+
+scalardbCluster:
+  extraVolumes:
+    - name: rds-ca
+      configMap:
+        name: rds-ca-cert
+
+  # mountPath は接続文字列の sslrootcert と対で維持する（test 側は
+  # modules/kubernetes/scalardb/main.tf の local.db_ssl_params が組み立てる）。
+  extraVolumeMounts:
+    - name: rds-ca
+      mountPath: /home/scalardb/.postgresql
+
+  scalardbClusterNodeProperties: |
+    ### Membership configurations
+    scalar.db.cluster.membership.type=KUBERNETES
+    scalar.db.cluster.membership.kubernetes.endpoint.namespace_name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAMESPACE_NAME}
+    scalar.db.cluster.membership.kubernetes.endpoint.name=${env:SCALAR_DB_CLUSTER_MEMBERSHIP_KUBERNETES_ENDPOINT_NAME}
+
+    ### Storage configurations - PostgreSQL（RDS）
+    scalar.db.storage=jdbc
+    scalar.db.contact_points=jdbc:postgresql://my-infra-staging-app-db.xxxxxxxxxxxx.ap-northeast-1.rds.amazonaws.com:5432/scalardb?ssl=true&sslmode=verify-ca&sslfactory=org.postgresql.ssl.LibPQFactory&sslrootcert=/home/scalardb/.postgresql/root.crt
+    scalar.db.username=${env:SCALAR_DB_USERNAME}
+    scalar.db.password=${env:SCALAR_DB_PASSWORD}
+    scalar.db.consensus_commit.isolation_level=SERIALIZABLE
+
+    ### Connection pool (Staging: 1 Pod × 200 = 200接続。3 Pod 時は 600接続)
+    scalar.db.jdbc.connection_pool.min_idle=20
+    scalar.db.jdbc.connection_pool.max_total=200
+
+    ### SQL configurations
+    scalar.db.sql.enabled=true
+
+    ### Auth configurations
+    scalar.db.cluster.auth.enabled=true
+
+    ### Prometheus metrics
+    scalar.db.cluster.node.prometheus_exporter.port=9080
+
+    ### License configurations
+    scalar.db.cluster.node.licensing.license_key=${env:SCALAR_DB_CLUSTER_LICENSE_KEY}
+    scalar.db.cluster.node.licensing.license_check_cert_pem=${env:SCALAR_DB_CLUSTER_LICENSE_CHECK_CERT_PEM}

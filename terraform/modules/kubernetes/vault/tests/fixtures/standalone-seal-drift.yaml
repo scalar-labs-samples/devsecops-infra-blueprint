@@ -1,0 +1,13 @@
+# test（standalone）の直書きの seal が断片とずれた（kms_key_id が無い）。
+server:
+  ha:
+    enabled: false
+  standalone:
+    config: |
+      storage "file" {
+        path = "/vault/data"
+      }
+
+      seal "awskms" {
+        region = "${region}"
+      }

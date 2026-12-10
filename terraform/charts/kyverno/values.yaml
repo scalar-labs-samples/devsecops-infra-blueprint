@@ -1,0 +1,34 @@
+# 全環境共通の設定をここに書く
+# 環境固有の設定は values-<env>.yaml に書く（例: values-test.yaml）
+
+# ============================================================
+# resourceFilters: Webhook 対象外とする namespace を指定
+#
+# kube-system を除外しないと VPC CNI デッドロックが発生する可能性がある。
+# （全ノードがドレイン状態のとき、Kyverno が応答できず VPC CNI Pod が
+#   起動できなくなりクラスターネットワークが停止するリスク）
+# 参照: https://kyverno.io/docs/installation/platform-notes/#notes-for-eks
+# ============================================================
+# ============================================================
+# 旧: migration: post-upgrade hook（bitnami/kubectl Job）を無効化
+#
+# chart 3.4.4 時点では Kyverno upgrade 時に CRD migration 用の post-upgrade hook Job が
+# 自動実行され、そのイメージ（bitnami/kubectl）が Docker Hub rate limit で
+# ImagePullBackOff になり Helm upgrade が timed out → ロールバックする問題が発生していた。
+# アップグレード先の chart 3.8.2 では policy reports の実装が
+# openreports ベースに切り替わり、この post-upgrade hook 自体と `policyReportsCleanup`
+# values キーが chart から削除されたため、この無効化設定は不要になった。
+# （chart バージョン変遷の経緯は values-staging.yaml / main.tf の関連コメントも参照）
+# ============================================================
+
+config:
+  resourceFilters:
+    - "[Event,*,*]"
+    - "[*,kube-system,*]"
+    - "[*,kube-public,*]"
+    - "[*,kube-node-lease,*]"
+    - "[*,kyverno,*]"
+    # GKE マネージド namespace（Google Managed Prometheus / GKE 内部コンポーネント）
+    # EKS では存在しない namespace だが、未定義 namespace への filter は無害。
+    - "[*,gmp-system,*]"
+    - "[*,gmp-public,*]"

@@ -1,0 +1,43 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-kong-ingress-service
+# policies/exceptions/kong-ingress-service.yaml だけを載せる（skip がこの例外から来たと言えるように、1 テスト 1 例外）。
+# Kong の ingress Service だけが外れ、同じ namespace でも名前・ラベル・type・annotation が違えば外れない。
+policies:
+- ../../checks/restrict-service-type.yaml
+exceptions:
+- ../../exceptions/kong-ingress-service.yaml
+resources:
+- resources.yaml
+results:
+- policy: restrict-service-type
+  resources:
+  - app/compliant
+  kind: Service
+  result: pass
+- policy: restrict-service-type
+  resources:
+  - app/loadbalancer
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - kong/dataplane-ingress-kong-abcde-fghij
+  kind: Service
+  result: skip
+- policy: restrict-service-type
+  resources:
+  - kong/dataplane-ingress-kong-abcde-nodeport
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - kong/other-lb
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - scalardb-analytics/scalardb-analytics-server-nodeport
+  kind: Service
+  result: fail

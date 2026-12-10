@@ -1,0 +1,72 @@
+# GCP test 環境固有設定（gcpckms seal / standalone / SPOF 許容構成）
+# Staging 以降は HA・マルチレプリカ設定を上書きする別ファイルを extra_values_files で渡すこと。
+#
+# PROJECT / REGION / KEY_RING / CRYPTO_KEY は unseal.config から
+# Terraform の templatefile() で注入される（terraform/modules/kubernetes/vault/main.tf 参照）。
+# serviceAccount.annotations / dataStorage.storageClass はここに書かず、モジュールの
+# service_account_annotations / storage_class 変数（helm set）で注入する。
+#
+# 【Terraform（modules/vault）→ Vault API アクセスについて】
+# service.type は ClusterIP のまま。手元 apply も CI も kubectl port-forward 経由。
+# CI 側の配線は .gitlab-ci.yml の .gcp_terraform_k8s_vault_base にあり、port-forward を張るのは
+# refresh 付き plan と apply の2ジョブだけ。
+#
+# 【PVC 永続化の注意】
+# dataStorage の reclaimPolicy はデフォルト Delete のため、PVC を誤削除すると
+# Vault データが失われ初期化からやり直しになる。本番昇格前に Retain への変更を検討すること。
+#
+# 【Audit Log】
+# auditStorage は無効（dataStorage と同じ PVC に格納）。/vault/audit は存在しない点に注意。
+# Vault の audit log 有効化は初期化後に vault audit enable file file_path=/vault/data/audit.log
+# で設定する（Phase 1a 相当）。
+
+server:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  ha:
+    # Test 環境は SPOF 許容で standalone 構成（HA 不要）
+    enabled: false
+  dataStorage:
+    enabled: true
+    size: 10Gi
+  standalone:
+    config: |
+      ui = true
+
+      listener "tcp" {
+        tls_disable = 1
+        address = "[::]:8200"
+        cluster_address = "[::]:8201"
+      }
+
+      storage "file" {
+        path = "/vault/data"
+      }
+
+      seal "gcpckms" {
+        project    = "${project}"
+        region     = "${region}"
+        key_ring   = "${key_ring}"
+        crypto_key = "${crypto_key}"
+      }
+  service:
+    # GCP 環境では IAP トンネル経由で踏み台からアクセスするため ClusterIP で十分
+    type: ClusterIP
+  nodeSelector:
+    node-role: system
+
+# 同上。切らないと使わない MutatingWebhookConfiguration が admission パスに残る。
+# 下の nodeSelector / affinity は false の間は効かないが、有効化するときの手掛かりとして残す。
+injector:
+  enabled: false
+  nodeSelector:
+    node-role: system
+  affinity: {}
+
+ui:
+  enabled: true

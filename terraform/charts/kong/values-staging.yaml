@@ -1,0 +1,26 @@
+# Staging環境: Kong Operator 差分設定
+# values.yaml（全環境共通）の上に重ねて適用される。
+#
+# chart 1.3.0（app 2.2.0）を使用。
+# 1.3.0 には cluster-wide リソース（ClusterRole 等）のラベル移行バグがあり 1.4.0 で修正予定だが、
+# 2026-07 時点で 1.4.0 は Kong Helm リポジトリに未公開（`helm search repo kong/kong-operator --versions` で確認）。
+# そのため現時点で選択可能な最新版として 1.3.0 を採用。
+# ValidatingAdmissionWebhook の根本解決は v1.5.0 のため、values.yaml の
+# validating.enabled: false は staging でも継続して必要。
+#
+# upstream mTLS 設定（Kong → Pod 間の cert-manager 証明書）は Phase Cで追加する。
+
+# Staging: Kong Operator コントローラを 2 台に冗長化する（リーダー選出あり）
+# chart の strategy は Recreate 固定のため、この冗長化はノード障害向けで無停止アップグレードにはならない。
+replicaCount: 2
+
+# values.yaml の nodeAffinity（app ノード固定）とマージされる。
+# app-pool は Karpenter 管理で必要台数まで伸びるため required を使用する。
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: kong-operator
+          app.kubernetes.io/instance: kong-operator

@@ -1,0 +1,98 @@
+# [plugins-enterprise/] KongPlugin: openid-connect（Bearer 検証）
+# admission webhook を通過させるため konghq.com/skip-validation: "true" ラベルが必要
+#
+# 適用方法: overlay が components/plugins-enterprise を読み込むので、kubectl apply -k で入る
+# （envsubst は使わない。廃止済み）。issuer のレルム名は下の config.issuer の末尾が
+# 仮の値（__KEYCLOAK_REALM__）になっていて、overlays/<cloud>/openid-connect-issuer-patch.yaml が
+# 実際のレルム名に置き換える。patch が当たらないと仮の値のまま描画されるので、
+# scripts/check-kong-kustomize.sh が描画結果の issuer を overlay ごとの期待値と突き合わせる。
+# レルム名は terraform/environments/<cloud>/test/kubernetes/main.tf の local.keycloak_realm と一致させること。
+#
+# [適用範囲] ルート単位（グローバル適用しない）
+#   旧構成は KongPluginBinding + scope: GlobalInControlPlane で全ルートに適用していたが、
+#   KIC モードでは KongPluginBinding は翻訳対象外のため使えない。
+#   さらにグローバル適用すると Keycloak 自身の /realms 配下やヘルスチェックまで
+#   Bearer 必須になって 401 になるため、KongClusterPlugin への置き換えもしない。
+#
+# ⚠️ 現状このプラグインはどの HTTPRoute からも参照されていない（意図的に無効）。
+#    kong ns には HTTPRoute を置かない方針のため、このままでは参照されようがない。
+#
+# ▼ 有効化する手順（KIC モデル）
+#   1. このファイルの metadata.namespace を、公開対象の HTTPRoute と同じ ns に変更する
+#      （overlays/<cloud>/openid-connect-issuer-patch.yaml も同じ namespace に直す。patch は namespace: kong で
+#      対象を決めるので、直さないと当たらず kustomize が落ちる）
+#      （KIC は konghq.com/plugins 注釈から同一 ns の KongPlugin しか解決しないため）
+#   2. 対象の HTTPRoute に konghq.com/plugins: openid-connect 注釈を付ける
+#
+#   例: app ns の API を Bearer 必須にする場合
+#     このファイル → metadata.namespace: app
+#     HTTPRoute 側 → metadata.annotations["konghq.com/plugins"]: openid-connect
+#
+# ingress class の注釈は不要（KIC が class でフィルタするのは KongClusterPlugin /
+# KongVault など参照元を持たないリソースのみ。KongPlugin は HTTPRoute の
+# konghq.com/plugins 注釈から名指しされるため対象外）。
+#
+# [認証方式] bearer のみ
+# TODO(Staging): 外部公開 URL（ドメイン + TLS）が確定したタイミングで、
+# authorization_code を Kong で担うか各アプリで引き続き担うか改めて判断する。
+# Kong で担う場合に必要なもの: redirect_uri / session_secret / Keycloak の Valid Redirect URIs 登録
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: openid-connect
+  namespace: kong
+  labels:
+    example.io/apply-stage: plugins
+    konghq.com/skip-validation: "true"
+plugin: openid-connect
+config:
+  issuer: http://keycloak-keycloakx-http.auth.svc.cluster.local:80/realms/__KEYCLOAK_REALM__
+  client_id:
+    - kong
+  scopes:
+    - openid
+    - profile
+    - email
+  # aud クレームを kong クライアントに限定する
+  # 同一 Realm 内の別クライアントで発行されたトークンをKongが受け入れないようにするため
+  audience_required:
+    - kong
+  verify_claims: true
+  auth_methods:
+    - bearer
+  # 未設定だと KIC → Konnect の config ミラーが building state で失敗し、Konnect の
+  # Gateway services / Routes が空のままになる（DataPlane への配布は成功するのでルーティングは無事）。
+  # decK v1.59+ で明示必須。session_secret / client_secret と違い referenceable ではないため
+  # {vault://...} は解決されずリテラルが salt になる。token endpoint 応答のキャッシュキー用の
+  # salt で認証情報ではない。変更するとトークンキャッシュが失効する。
+  # 値は例。使うときは `openssl rand -base64 16` で作り直す。
+  cache_tokens_salt: "56sR2KHoTkp44OEwIibG1g==" # gitleaks:allow
+  # Keycloakのトークンクレームをアプリへのヘッダとして渡す
+  # クライアントが X-Authenticated-* を偽装して送ってきた場合、claim 欠落時に
+  # クライアント由来のヘッダーをクリアする修正が Kong 3.14.0.0 に入っている。
+  upstream_headers:
+    - header: X-Authenticated-Sub
+      path:
+        - sub
+    - header: X-Authenticated-Username
+      path:
+        - preferred_username
+    - header: X-Authenticated-Email
+      path:
+        - email
+    - header: X-Authenticated-Groups
+      path:
+        - groups
+  # ⚠️ この issuer（内部 DNS）は、このまま HTTPRoute から参照すると必ず落ちる。
+  #
+  # test の Keycloak にも --hostname=<外部URL> が入ったため、
+  # 「KC_HOSTNAME を外部公開URLに設定した場合」という以前の TODO の条件は test でも
+  # 成立している。発行されるトークンの iss は外部 URL になり、discovery が返す
+  # token_endpoint / jwks_uri も外部 URL になる（hostname-backchannel-dynamic は既定 false）。
+  # このプラグインはどの HTTPRoute からも参照されていないので現時点の実害は無い。
+  #
+  # 参照する前に staging の kubernetes/staging/base/kong/plugins/oidc-grafana.yaml と同じ 3 点を足す:
+  #   1. issuers_allowed に外部 issuer（http://keycloak.<base_domain>/realms/<KEYCLOAK_REALM>）
+  #   2. jwks_endpoint を内部 DNS で上書き（Pod → 自クラスタの NLB はヘアピンで通らない）
+  #   3. verify_parameters: false（設定した issuer と discovery の issuer の不一致を許容する）
+  # 外部 URL を埋めるには overlay の patch に値を足す（現在は issuer のレルム名のみ）。

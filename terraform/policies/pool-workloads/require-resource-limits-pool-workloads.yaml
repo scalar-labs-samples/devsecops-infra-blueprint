@@ -1,0 +1,47 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-resource-limits-pool-workloads
+  annotations:
+    policies.kyverno.io/title: ノードプール行き Namespace の resource limits 必須化
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      namespace のラベル example.io/node-pool（app / scalar）がある namespace の Pod に、resources.requests / limits（cpu・memory）が
+      設定されているか検証する。Karpenter や cluster autoscaler は Pod の requests を入力にノードサイズと縮退を判断するため、
+      未設定だと過小なノードが立つ。containers と initContainers の両方を見る（initContainers は無い Pod では対象外）。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    # 対象は namespace のラベルで選ぶ。注入側（module の inject-*-pool-scheduling・protect-batch-from-disruption）と
+    # 同じキーと値。変えるときは module の node_pool_label_key・node_pools と tests/pool-workloads/values.yaml も直す
+    # （module の precondition が、この selector と注入側のずれを plan で止める）。
+    namespaceSelector:
+      matchExpressions:
+      - key: example.io/node-pool
+        operator: In
+        values:
+        - app
+        - scalar
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  validations:
+  # 値の中身（"500m" など）は見ない。キーがあれば通す（旧型の pattern は "?*" で、空文字だけを弾いていた）。
+  - expression: >-
+      object.spec.containers.all(c,
+        ['cpu', 'memory'].all(k,
+          k in c.?resources.?requests.orValue({}) && k in c.?resources.?limits.orValue({})))
+    message: resources.requests / resources.limits（cpu・memory）が未設定です。containers に追加してください。
+  # initContainers が無い Pod は orValue([]) で空リストになり、all() が true を返す（対象外）。
+  - expression: >-
+      object.spec.?initContainers.orValue([]).all(c,
+        ['cpu', 'memory'].all(k,
+          k in c.?resources.?requests.orValue({}) && k in c.?resources.?limits.orValue({})))
+    message: initContainers の resources.requests / resources.limits（cpu・memory）が未設定です。

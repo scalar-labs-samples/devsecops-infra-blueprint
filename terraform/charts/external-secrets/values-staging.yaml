@@ -1,0 +1,110 @@
+# Staging環境固有設定
+# values-test.yaml は staging/kubernetes/main.tf では使用しない。
+# このファイルが extra_values_files として単独で渡されるため全設定を含めること。
+#
+# Vault → K8s Secret の同期は ESO に一本化している（以前の作業で Vault CSI Driver を撤去した）。
+# Phase C での cert-manager 導入後に webhook.certManager.enabled: true を設定する。
+
+# ExternalSecret の同期失敗（SecretSyncedError）を PrometheusRule で検知するため
+# externalsecret_status_condition 等のコントローラメトリクスを Prometheus に渡す。
+# renderMode の既定 skipIfMissing は、ServiceMonitor CRD が無いクラスターで
+# エラーにならず 0 件レンダリングする。ESO は apply #1、kube-prometheus-stack は #2 のため
+# 新規構築・DR 後は無言でスキップされる（復旧後の確認手順は Runbook 側）。
+serviceMonitor:
+  enabled: true
+
+  # false（既定）だと ESO 側の namespace ラベルが exported_namespace にリネームされ、
+  # アラートの復旧コマンド kubectl -n <ns> が必ず失敗する。
+  # cert-manager values-staging.yaml と同じ理由。
+  honorLabels: true
+
+# Staging: コントローラを 2 台に冗長化する
+replicaCount: 2
+
+# 既定の false だと 2 台が同じ ExternalSecret を同時に reconcile する。片方が成功を
+# 記録すると、もう片方は "skipping refresh" で抜けて externalsecret_status_condition を
+# 更新せず、起動直後の Ready=False が次の refresh（1h）まで残って ExternalSecretSyncFailed が
+# 毎朝約 1 時間鳴る（〜12 に実測）。leader だけが reconcile すれば系列は 1 台分になる。
+leaderElect: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+nodeSelector:
+  node-role: system
+
+# system node min=2 固定（2026-06 対応済み）のため required を使用
+# maxSurge: 0 / maxUnavailable: 1 で rolling update デッドロックを防ぐ
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 0
+    maxUnavailable: 1
+
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: external-secrets
+          app.kubernetes.io/instance: external-secrets
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+webhook:
+  replicaCount: 2
+  nodeSelector:
+    node-role: system
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: external-secrets-webhook
+            app.kubernetes.io/instance: external-secrets
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+certController:
+  replicaCount: 2
+  nodeSelector:
+    node-role: system
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: external-secrets-cert-controller
+            app.kubernetes.io/instance: external-secrets
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi

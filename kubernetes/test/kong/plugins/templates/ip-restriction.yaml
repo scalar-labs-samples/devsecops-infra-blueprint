@@ -1,0 +1,18 @@
+# [templates/] Kustomize の外に置いている雛形。どの overlay・スクリプトも適用しない。
+# 適用するものは kubernetes/test/kong/components/plugins*/ に置いて kustomization.yaml に列挙する。
+# [templates/] このディレクトリのファイルはそのままkubectl applyできない
+# allowまたはdenyに最低1つのIPアドレス/CIDRを設定しないとwebhookに弾かれるため
+# 使い方: アプリのマニフェストにコピーして実際のIPを設定してからapplyすること
+#
+# サービス個別適用 — 特定のルート/サービスへのIPアクセス制御
+# 必須変更: allowまたはdenyに許可/拒否するIPアドレス/CIDRを設定すること
+# 設定後: アプリのマニフェストでKongPluginBindingを作成し targetsにルート/サービスを指定すること
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: ip-restriction
+  namespace: kong
+plugin: ip-restriction
+config:
+  allow:
+    - 0.0.0.0/0  # TODO: 実際の許可IPに変更すること

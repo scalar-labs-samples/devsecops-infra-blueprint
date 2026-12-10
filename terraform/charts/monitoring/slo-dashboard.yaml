@@ -1,0 +1,353 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slo-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: SLO
+data:
+  slo-dashboard.json: |
+    {
+      "title": "SLO Overview",
+      "uid": "slo-overview",
+      "tags": ["slo", "pyrra"],
+      "timezone": "browser",
+      "schemaVersion": 38,
+      "refresh": "1m",
+      "time": { "from": "now-7d", "to": "now" },
+      "panels": [
+        {
+          "id": 1,
+          "title": "Kong Availability — 現在の達成率 (1h)",
+          "type": "stat",
+          "gridPos": { "x": 0, "y": 0, "w": 8, "h": 4 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value",
+            "orientation": "auto"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 3,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 0.90 },
+                  { "color": "green", "value": 0.95 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "1 - sum(rate(kong_http_requests_total{code=~\"5..\"}[1h])) / sum(rate(kong_http_requests_total[1h]))",
+            "legendFormat": "Kong Availability",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 2,
+          "title": "Kong Latency P95 (1h)",
+          "type": "stat",
+          "gridPos": { "x": 8, "y": 0, "w": 8, "h": 4 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value",
+            "orientation": "auto"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "decimals": 0,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "yellow", "value": 300 },
+                  { "color": "red", "value": 400 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "histogram_quantile(0.95, sum by(le) (rate(kong_request_latency_ms_bucket{service!~\"httproute\\\\.auth\\\\..*\"}[1h])))",
+            "legendFormat": "P95 Latency",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 3,
+          "title": "ScalarDB Availability — 現在の達成率 (1h)",
+          "type": "stat",
+          "gridPos": { "x": 16, "y": 0, "w": 8, "h": 4 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "colorMode": "background",
+            "graphMode": "none",
+            "textMode": "value",
+            "orientation": "auto"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 3,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 0.99 },
+                  { "color": "green", "value": 0.995 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "1 - sum(rate(scalardb_cluster_stats_total_failure[1h])) / (sum(rate(scalardb_cluster_stats_total_success[1h])) + sum(rate(scalardb_cluster_stats_total_failure[1h]))) or vector(1)",
+            "legendFormat": "ScalarDB Availability",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 4,
+          "title": "Kong Availability — エラーバジェット残量 (7d)",
+          "type": "gauge",
+          "gridPos": { "x": 0, "y": 4, "w": 8, "h": 5 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "minVizWidth": 75,
+            "minVizHeight": 75
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "min": 0,
+              "max": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 0.25 },
+                  { "color": "green", "value": 0.5 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "1 - sum(increase(kong_http_requests_total{code=~\"5..\"}[7d])) / ((1 - 0.95) * sum(increase(kong_http_requests_total[7d])))",
+            "legendFormat": "Error Budget 残量",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 5,
+          "title": "Kong Latency — エラーバジェット残量 (7d)",
+          "type": "gauge",
+          "gridPos": { "x": 8, "y": 4, "w": 8, "h": 5 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "minVizWidth": 75,
+            "minVizHeight": 75
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "min": 0,
+              "max": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 0.25 },
+                  { "color": "green", "value": 0.5 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "1 - sum(increase(kong_request_latency_ms_bucket{le=\"400.0\", service!~\"httproute\\\\.auth\\\\..*\"}[7d])) / sum(increase(kong_request_latency_ms_count{service!~\"httproute\\\\.auth\\\\..*\"}[7d]))",
+            "legendFormat": "Error Budget 残量",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 6,
+          "title": "ScalarDB Availability — エラーバジェット残量 (7d)",
+          "type": "gauge",
+          "gridPos": { "x": 16, "y": 4, "w": 8, "h": 5 },
+          "datasource": { "type": "prometheus" },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "minVizWidth": 75,
+            "minVizHeight": 75
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "min": 0,
+              "max": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "red", "value": null },
+                  { "color": "yellow", "value": 0.25 },
+                  { "color": "green", "value": 0.5 }
+                ]
+              }
+            }
+          },
+          "targets": [{
+            "expr": "1 - sum(increase(scalardb_cluster_stats_total_failure[7d])) / ((1 - 0.995) * (sum(increase(scalardb_cluster_stats_total_success[7d])) + sum(increase(scalardb_cluster_stats_total_failure[7d])))) or vector(1)",
+            "legendFormat": "Error Budget 残量",
+            "refId": "A"
+          }]
+        },
+        {
+          "id": 7,
+          "title": "Kong Availability — バーンレート推移",
+          "description": "1.0 = 予算通りの消費速度。1.0 超 = 予算超過。ErrorBudgetBurn アラートは短期 > 14x または 7x で発火する。",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 9, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 2,
+              "custom": { "lineWidth": 2 }
+            }
+          },
+          "targets": [
+            {
+              "expr": "kong_http_requests:burnrate1m{slo=\"kong-availability\"}",
+              "legendFormat": "1m",
+              "refId": "A"
+            },
+            {
+              "expr": "kong_http_requests:burnrate15m{slo=\"kong-availability\"}",
+              "legendFormat": "15m",
+              "refId": "B"
+            },
+            {
+              "expr": "kong_http_requests:burnrate1h30m{slo=\"kong-availability\"}",
+              "legendFormat": "1h30m",
+              "refId": "C"
+            },
+            {
+              "expr": "kong_http_requests:burnrate6h{slo=\"kong-availability\"}",
+              "legendFormat": "6h",
+              "refId": "D"
+            }
+          ]
+        },
+        {
+          "id": 8,
+          "title": "ScalarDB Availability — バーンレート推移",
+          "description": "1.0 = 予算通りの消費速度。1.0 超 = 予算超過。",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 9, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 2,
+              "custom": { "lineWidth": 2 }
+            }
+          },
+          "targets": [
+            {
+              "expr": "scalardb_cluster_stats_total_success:burnrate1m{slo=\"scalardb-availability\"}",
+              "legendFormat": "1m",
+              "refId": "A"
+            },
+            {
+              "expr": "scalardb_cluster_stats_total_success:burnrate15m{slo=\"scalardb-availability\"}",
+              "legendFormat": "15m",
+              "refId": "B"
+            },
+            {
+              "expr": "scalardb_cluster_stats_total_success:burnrate1h30m{slo=\"scalardb-availability\"}",
+              "legendFormat": "1h30m",
+              "refId": "C"
+            },
+            {
+              "expr": "scalardb_cluster_stats_total_success:burnrate6h{slo=\"scalardb-availability\"}",
+              "legendFormat": "6h",
+              "refId": "D"
+            }
+          ]
+        },
+        {
+          "id": 9,
+          "title": "Kong Latency P95 / P50 推移",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 17, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms",
+              "decimals": 0,
+              "custom": { "lineWidth": 2 }
+            },
+            "overrides": [
+              {
+                "matcher": { "id": "byName", "options": "SLO 閾値 400ms" },
+                "properties": [
+                  { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } },
+                  { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum by(le) (rate(kong_request_latency_ms_bucket{service!~\"httproute\\\\.auth\\\\..*\"}[5m])))",
+              "legendFormat": "P95",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.50, sum by(le) (rate(kong_request_latency_ms_bucket{service!~\"httproute\\\\.auth\\\\..*\"}[5m])))",
+              "legendFormat": "P50",
+              "refId": "B"
+            },
+            {
+              "expr": "vector(400)",
+              "legendFormat": "SLO 閾値 400ms",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "id": 10,
+          "title": "Kong HTTP 5xx エラー率推移",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 17, "w": 12, "h": 8 },
+          "datasource": { "type": "prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 3,
+              "custom": { "lineWidth": 2 }
+            }
+          },
+          "targets": [{
+            "expr": "sum(rate(kong_http_requests_total{code=~\"5..\"}[5m])) / sum(rate(kong_http_requests_total[5m]))",
+            "legendFormat": "5xx エラー率",
+            "refId": "A"
+          }]
+        }
+      ]
+    }

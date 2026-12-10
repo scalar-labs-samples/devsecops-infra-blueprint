@@ -1,0 +1,25 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-labels
+  annotations:
+    policies.kyverno.io/title: 必須ラベルチェック
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: low
+    policies.kyverno.io/description: Pod に app / team / env ラベルが付与されているか検証する。例外は PolicyException（policies/exceptions/）で外す。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  validations:
+  - expression: >-
+      ['app', 'team', 'env'].all(k, object.metadata.?labels[?k].orValue('') != '')
+    message: Pod に必須ラベル（app / team / env）が不足しています。metadata.labels に追加してください。

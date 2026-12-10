@@ -1,0 +1,4 @@
+# 全環境共通の設定をここに書く
+# 環境固有の設定は values-<env>.yaml に書く（例: values-test.yaml）
+
+installCRDs: true

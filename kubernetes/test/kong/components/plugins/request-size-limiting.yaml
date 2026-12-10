@@ -1,0 +1,33 @@
+# KongClusterPlugin: request-size-limiting（グローバル適用・OSS）
+# API 層の WAF。リクエスト本文の上限を超えたものを 413 で弾く。
+#
+# 入口の WAF は本文の先頭 8 KB より後ろを見ず、SizeRestrictions_BODY を Count にする設計。
+# 本文の大きさの上限はこのプラグインで持つ。上限が正規の最大のリクエストに近いほど、
+# どこも検査しない本文が狭まる。
+#
+# allowed_payload_size: 10 MB は暫定値。公開ルートの最大の正規リクエスト（Grafana のダッシュボード保存と
+# Scalar Manager）をまだ測っていないため、大きすぎる側に置いている。測れたらこの値を下げる。
+# require_content_length は false: Content-Length の無い（chunked の）リクエストも数える。
+# true にすると chunked の送信が 411 になり、正規のクライアントを止めうる。
+# ただし false のとき、このプラグインは本文を最後まで受け取ってから大きさを数える（3.14 で実測: chunked
+# 60MB を全部受け取り、一時ファイルが 47MB になってから 413。上限の手前で止まらない）。そのため DataPlane の
+# env KONG_NGINX_PROXY_CLIENT_MAX_BODY_SIZE にも同じ値（10m）を置き、nginx が上限で受信を止める（同じ実測で
+# 10MB 付近で 413 を返して切断した）。置き場所は kubernetes/test/kong/base/gateway-configuration.yaml。
+# allowed_payload_size を変えるときは、その env も同じ値にする（片方だけ上げると、上げていない側が上限になる）。
+#
+# 全ルートに付く。全ルートの上限が同じなので、ファイルを送るルートを載せるときは上限を見直す。
+apiVersion: configuration.konghq.com/v1
+kind: KongClusterPlugin
+metadata:
+  name: request-size-limiting
+  annotations:
+    # KIC は KongClusterPlugin を ingress class でフィルタし、不一致なら設定から削除する
+    kubernetes.io/ingress.class: kong
+  labels:
+    example.io/apply-stage: plugins
+    global: "true"
+plugin: request-size-limiting
+config:
+  allowed_payload_size: 10
+  size_unit: megabytes
+  require_content_length: false

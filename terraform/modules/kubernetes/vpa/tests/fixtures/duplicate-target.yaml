@@ -1,0 +1,3 @@
+# values.yaml の velero と同じ velero/Deployment/velero を別のキーで指す。
+targets:
+  velero-again: { class: A, namespace: velero, kind: Deployment, targetName: velero }

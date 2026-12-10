@@ -1,0 +1,31 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-httproute-auth-plugin
+  annotations:
+    policies.kyverno.io/title: 認証必須 HTTPRoute の OIDC プラグイン維持
+    policies.kyverno.io/category: Kong Gateway
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      example.io/require-auth=true の namespace の全 HTTPRoute は konghq.com/plugins 注釈に認証(oidc)プラグインを含める必要がある。
+      認証の黙った無効化・並行ルート追加による回避を防ぐ。注: oidc は名前の部分一致でありプラグイン種別(openid-connect)は検証しない。
+spec:
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    # ルート自身のラベルで opt-in すると、ラベルと注釈を同時に消して抜けられる。ルート作者が消せない namespace ラベルで当てる。
+    namespaceSelector:
+      matchLabels:
+        example.io/require-auth: "true"
+    resourceRules:
+    - apiGroups: ["gateway.networking.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["httproutes"]
+  validations:
+  - expression: >-
+      object.metadata.?annotations[?'konghq.com/plugins'].orValue('').contains('oidc')
+    message: example.io/require-auth=true の namespace の HTTPRoute は konghq.com/plugins 注釈に認証(oidc)プラグインを含める必要があります。

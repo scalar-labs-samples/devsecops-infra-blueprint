@@ -1,0 +1,29 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: exceptions-scalardb-analytics-internal-lb-external
+# policies/exceptions/scalardb-analytics-internal-lb.yaml の負のケース。名前・namespace・type が同じでも、
+# 内部 LB の annotation が無い（= 外部 LB になる）Service は外れない。
+# 同じ名前・namespace のリソースは 1 テストに 1 つしか置けないので、skip のケースとはテストを分けている。
+policies:
+- ../../checks/restrict-service-type.yaml
+exceptions:
+- ../../exceptions/scalardb-analytics-internal-lb.yaml
+resources:
+- resources.yaml
+results:
+- policy: restrict-service-type
+  resources:
+  - app/compliant
+  kind: Service
+  result: pass
+- policy: restrict-service-type
+  resources:
+  - app/loadbalancer
+  kind: Service
+  result: fail
+- policy: restrict-service-type
+  resources:
+  - scalardb-analytics/scalardb-analytics-server-external
+  kind: Service
+  result: fail
