@@ -28,6 +28,14 @@
 
 VPA 本体は GKE の組み込み機能を使います。
 
+## このリポジトリに含めている他のプロジェクトのファイル
+
+参照するだけでなく、ファイルそのものをこのリポジトリに置いているのは次だけです。
+
+| 何を | 置き場所 | 取得元 | 改変 | ライセンス |
+|---|---|---|---|---|
+| Kyverno 公式ポリシー（Pod Security Standards Baseline の ValidatingPolicy 10 本） | `terraform/policies/pod-security-baseline/` | [`kyverno/policies` の `pod-security-vpol/baseline`](https://github.com/kyverno/policies/tree/ec478cb5996376c0d2f09520675805a8e33297c9/pod-security-vpol/baseline)（commit `ec478cb`） | なし（取得時の sha256 を `SHA256SUMS` に残し、`scripts/check-kyverno-policy-upstream.sh` で照合） | Apache-2.0 |
+
 ## コンテナイメージ
 
 クラスター上で動くイメージです。Kyverno のポリシーで、この一覧（`terraform/environments/gcp/test/kubernetes/terraform.tfvars` の `allowed_images`）以外のイメージは動かせないようにしています。
@@ -104,7 +112,8 @@ provider の版は、各 root の `.terraform.lock.hcl` の値です。
 
 このリポジトリのライセンスは [`LICENSE.txt`](LICENSE.txt)（Apache License 2.0）です。上の表の各ライセンスを、公式リポジトリの表示（2026-11 時点）で確かめたうえで決めました。
 
-- **他のプロジェクトのコードやバイナリは、このリポジトリに含めていません。** Helm chart は名前とバージョンで、イメージは名前とタグ（または digest）で、Gateway API の CRD は URL で参照するだけです。含まれるのは、Terraform・Helm values・Kustomize・スクリプトと、このリポジトリで書いたローカル chart（`terraform/charts/vpa`）です。そのため、参照先のライセンスが、このリポジトリの配布条件を決めることはありません。
+- **他のプロジェクトのコードやバイナリは、Kyverno 公式ポリシー 10 本を除いて、このリポジトリに含めていません。** Helm chart は名前とバージョンで、イメージは名前とタグ（または digest）で、Gateway API の CRD は URL で参照するだけです。含まれるのは、Terraform・Helm values・Kustomize・スクリプトと、このリポジトリで書いたローカル chart（`terraform/charts/vpa`）と、上の「[このリポジトリに含めている他のプロジェクトのファイル](#このリポジトリに含めている他のプロジェクトのファイル)」に挙げた Kyverno 公式ポリシーです。参照するだけのものは、そのライセンスがこのリポジトリの配布条件を決めることはありません。
+- **含めている Kyverno 公式ポリシーは Apache-2.0 で、このリポジトリと同じライセンスです。** 改変しておらず、取得元のファイルには著作権表示も NOTICE ファイルも無いため、Apache-2.0 の全文（`LICENSE.txt`）と取得元の明記で条件を満たします。
 - **コピーレフト（GPL）のものは、参照だけで、含めていません。** busybox（GPL-2.0）はイメージ名で参照するだけで、ShellCheck（GPL-3.0）は開発時の道具です。Grafana・Loki・Tempo（AGPL v3）は使っていません。
 - **BSL 1.1（Terraform・Vault）と商用（ScalarDB・Kong Enterprise・Kubecost）は、使う側の条件です。** このリポジトリの配布条件ではないので、利用者が各製品の条件を確認します。下の「ライセンスの注意」と README の「注意事項」に書いています。
 - 参照先のうち、chart・provider・Operator の大半は Apache-2.0 か MPL-2.0 で、Apache-2.0 と矛盾しません。
